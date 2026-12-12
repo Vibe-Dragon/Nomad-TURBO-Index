@@ -29,6 +29,37 @@ def virtual_source(zim_source: str, inner_path: str) -> str:
     return "zimdoc\n" + (zim_source or "") + "\n" + (inner_path or "")
 
 
+def document_pair(source: str | None) -> tuple[str, str] | None:
+    """Parent ZIM and inner path. The file list and the embed face use different prefixes."""
+    text = source or ""
+    if text.startswith("zimdoc\n"):
+        parts = text.split("\n", 2)
+        if len(parts) == 3 and parts[1] and parts[2]:
+            return parts[1], parts[2]
+        return None
+    if "\n" in text:
+        parent, _, inner = text.partition("\n")
+        if parent and inner:
+            return parent, inner
+    return None
+
+
+def virtual_from_embedding(source: str | None) -> str:
+    """File-list source for an embed face. Empty when the face is not an inner document."""
+    pair = document_pair(source)
+    if pair is None:
+        return ""
+    if (source or "").startswith("zimdoc\n"):
+        return source or ""
+    return virtual_source(pair[0], pair[1])
+
+
+def same_document(left: str | None, right: str | None) -> bool:
+    """True when both names are the same inner file."""
+    pair = document_pair(left)
+    return pair is not None and pair == document_pair(right)
+
+
 def parent_source(source: str | None) -> str:
     """The ZIM a virtual document row belongs to. Any other source is unchanged."""
     text = source or ""
@@ -51,6 +82,31 @@ def catalog_entries(text_paths, ocr_paths) -> tuple[tuple[str, str], ...]:
         if text:
             found[text] = "ocr"
     return tuple(sorted(found.items(), key=lambda item: item[0].casefold()))
+
+
+@dataclass(frozen=True)
+class DocumentTally:
+    """Closed inner documents. A list that is still being discovered stays out."""
+
+    done: int = 0
+    total: int = 0
+    waiting: int = 0
+
+
+def document_tally(groups) -> DocumentTally:
+    """Done and skipped over the closed total. An open list has no share of this count."""
+    done = 0
+    total = 0
+    for group in groups or ():
+        if not getattr(group, "closed", False):
+            continue
+        count = int(getattr(group, "total", 0) or 0)
+        if count <= 0:
+            continue
+        finished = int(getattr(group, "done", 0) or 0) + int(getattr(group, "skipped", 0) or 0)
+        total += count
+        done += min(count, max(0, finished))
+    return DocumentTally(done=done, total=total, waiting=max(0, total - done))
 
 
 def document_percent(closed: bool, total: int, done: int, skipped: int) -> int | None:

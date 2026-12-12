@@ -138,7 +138,9 @@ class ArticleFeed:
     def __init__(self) -> None:
         self._open: list[PreparedArticle] = []
         self._vectors: list[list[list[float] | None]] = []
-        self._claim: list[tuple[int, int]] = []
+        # One list per embed request already accepted. The oldest is index 0.
+        # A later request can be claimed before the oldest response is stored.
+        self._claims: list[list[tuple[int, int]]] = []
         # Running totals. Adding an article must not walk every chunk already waiting.
         self._waiting = 0
         self._filled = 0
@@ -147,8 +149,8 @@ class ArticleFeed:
         self._last_progress = (0, 0)
 
     def add(self, prepared: PreparedArticle) -> None:
-        if self._claim:
-            raise RuntimeError("finish the open embed call before adding articles")
+        # Appending keeps every open claim's item index valid. The next
+        # request can be filled while an older one is still in flight.
         count = len(prepared.inputs)
         self._open.append(prepared)
         self._vectors.append([None] * count)
@@ -172,23 +174,115 @@ class ArticleFeed:
     def pending(self) -> int:
         return self._waiting
 
+    def open_vectors(self) -> int:
+        """Chunks that already have vectors and are still in an open article.
+
+        A later article can be embedded before the one in front of it. Those
+        vectors are not in the upsert queue yet, and they still count against
+        the cap.
+        """
+        total = 0
+        for row in self._vectors:
+            for vector in row:
+                if vector is not None:
+                    total += 1
+        return total
+
+    def _claimed_pairs(self) -> set[tuple[int, int]]:
+        taken: set[tuple[int, int]] = set()
+        for claim in self._claims:
+            taken.update(claim)
+        return taken
+
     def next_inputs(self, width: int) -> list[str]:
-        if self._claim:
-            raise RuntimeError("the previous embed call has not been stored")
+        """Claim the next inputs. An older claim may still be in flight.
+
+        The texts are a copy of what that request will embed. A second call
+        takes the following inputs instead of refusing, so the next request
+        can be accepted before the previous response is stored.
+        """
+        taken = self._claimed_pairs()
         chosen: list[str] = []
         claim: list[tuple[int, int]] = []
         limit = max(1, int(width))
         for item_index, prepared in enumerate(self._open):
             for input_index, vector in enumerate(self._vectors[item_index]):
-                if vector is not None:
+                if vector is not None or (item_index, input_index) in taken:
                     continue
                 chosen.append(prepared.inputs[input_index])
                 claim.append((item_index, input_index))
                 if len(chosen) >= limit:
-                    self._claim = claim
+                    self._claims.append(claim)
                     return chosen
-        self._claim = claim
+        if claim:
+            self._claims.append(claim)
         return chosen
+
+    def plan_token_run(self, limit: int, slice_size: int, token_count, last: int | None = None) -> list[list[tuple[int, int, str]]]:
+        """The next inputs as one token walk, split into slices. Nothing is claimed.
+
+        A slice sorted on its own walks the short chunks again every time.
+        One run cut into slices continues, so that walk happens once. The
+        run starts at the end nearest `last`. The caller claims each slice
+        when the cap still has room, and claims the whole run it was given
+        so the article in front is not left behind a later slice.
+        """
+        room = int(limit)
+        if room < 1:
+            return []
+        size = max(1, int(slice_size))
+        taken = self._claimed_pairs()
+        pool: list[tuple[int, int, int, int, int, str]] = []
+        seq = 0
+        for item_index, prepared in enumerate(self._open):
+            inputs = prepared.inputs
+            vectors = self._vectors[item_index]
+            for input_index, vector in enumerate(vectors):
+                if vector is not None or (item_index, input_index) in taken:
+                    continue
+                text = inputs[input_index]
+                pool.append((int(token_count(text)), len(text), seq, item_index, input_index, text))
+                seq += 1
+                if len(pool) >= room:
+                    break
+            if len(pool) >= room:
+                break
+        if not pool:
+            return []
+        pool.sort()
+        if last is not None and abs(pool[-1][0] - int(last)) < abs(pool[0][0] - int(last)):
+            pool.reverse()
+        bands: list[list[tuple[int, int, str]]] = []
+        for start in range(0, len(pool), size):
+            band = pool[start : start + size]
+            bands.append([(item, index, text) for _count, _length, _seq, item, index, text in band])
+        return bands
+
+    def claim_pairs(self, pairs: list[tuple[int, int, str]]) -> list[str]:
+        """Claim one planned slice. Pairs already taken are left out."""
+        taken = self._claimed_pairs()
+        claim: list[tuple[int, int]] = []
+        texts: list[str] = []
+        for item, index, text in pairs:
+            if not (0 <= item < len(self._open)):
+                continue
+            row = self._vectors[item]
+            if not (0 <= index < len(row)) or row[index] is not None or (item, index) in taken:
+                continue
+            claim.append((item, index))
+            texts.append(text)
+        if claim:
+            self._claims.append(claim)
+        return texts
+
+    def claim_token_run(self, limit: int, slice_size: int, token_count, last: int | None = None) -> list[list[str]]:
+        """Claim a whole token run. Tests and a single fill use this together."""
+        groups: list[list[str]] = []
+        for band in self.plan_token_run(limit, slice_size, token_count, last):
+            texts = self.claim_pairs(band)
+            if texts:
+                groups.append(texts)
+        return groups
 
     def span_article_size(self, width: int) -> int:
         """Median chunk count of the articles the next `width` inputs belong to.
@@ -217,10 +311,10 @@ class ArticleFeed:
 
     def call_article_size(self) -> int:
         """Median chunk count of the articles in the open call. Zero when none are claimed."""
-        if not self._claim:
+        if not self._claims:
             return 0
         sizes: list[int] = []
-        for index in sorted({item for item, _input in self._claim}):
+        for index in sorted({item for item, _input in self._claims[0]}):
             if 0 <= index < len(self._open):
                 sizes.append(len(self._open[index].inputs))
         if not sizes:
@@ -234,10 +328,10 @@ class ArticleFeed:
         Returns split, dropped, or dropped-last, plus the article path.
         The claim is cleared so the caller asks for inputs again.
         """
-        if not self._claim or not 0 <= index < len(self._claim):
-            self._claim = []
+        if not self._claims or not 0 <= index < len(self._claims[0]):
+            self._claims.clear()
             raise RuntimeError("embedder rejected a chunk that is not in this batch")
-        item_index, input_index = self._claim[index]
+        item_index, input_index = self._claims[0][index]
         prepared = self._open[item_index]
         path = str(prepared.article.get("path") or "")
         owner, payload_pos = _payload_slot(prepared, input_index)
@@ -259,16 +353,18 @@ class ArticleFeed:
         section.payloads.insert(payload_pos + 1, right)
         self._vectors[item_index].insert(input_index + 1, None)
         self._waiting += 1
-        self._claim = []
+        # Later requests were claimed against the old indexes. Drop them.
+        # The caller discards those responses and sends the chunks again.
+        self._claims.clear()
         self._remember_progress()
         return "split", path
 
     def drop_claimed(self, index: int) -> tuple[str, str]:
         """Drop one claimed input. The article is bad when nothing remains."""
-        if not self._claim or not 0 <= index < len(self._claim):
-            self._claim = []
+        if not self._claims or not 0 <= index < len(self._claims[0]):
+            self._claims.clear()
             raise RuntimeError("embedder rejected a chunk that is not in this batch")
-        item_index, input_index = self._claim[index]
+        item_index, input_index = self._claims[0][index]
         prepared = self._open[item_index]
         path = str(prepared.article.get("path") or "")
         owner, payload_pos = _payload_slot(prepared, input_index)
@@ -278,7 +374,7 @@ class ArticleFeed:
         del section.payloads[payload_pos]
         del self._vectors[item_index][input_index]
         self._waiting -= 1
-        self._claim = []
+        self._claims.clear()
         self._remember_progress()
         if not prepared.inputs and (prepared.article.get("skip") or "").strip() not in ("read", "parse"):
             prepared.article["skip"] = "embed"
@@ -286,20 +382,30 @@ class ArticleFeed:
         return "dropped", path
 
     def push_vectors(self, vectors: list[list[float]]) -> list[tuple[PreparedArticle, list[list[float]]]]:
-        if len(vectors) != len(self._claim):
-            raise RuntimeError(f"embedder returned {len(vectors)} vectors for {len(self._claim)} chunks")
-        for (item_index, input_index), vector in zip(self._claim, vectors):
+        if not self._claims:
+            raise RuntimeError("embedder returned vectors for a call that is not open")
+        claim = self._claims[0]
+        if len(vectors) != len(claim):
+            raise RuntimeError(f"embedder returned {len(vectors)} vectors for {len(claim)} chunks")
+        for (item_index, input_index), vector in zip(claim, vectors):
             self._vectors[item_index][input_index] = vector
         moved = len(vectors)
         self._waiting -= moved
         self._filled += moved
-        self._claim = []
+        self._claims.pop(0)
         self._remember_progress()
         return self.drain_ready()
 
     def drain_ready(self) -> list[tuple[PreparedArticle, list[list[float]]]]:
+        """Emit finished articles. A claim on the front article keeps it put.
+
+        Later claims store item indexes. Each article that leaves shifts
+        those indexes down by one so a response still fills the right chunk.
+        """
         done: list[tuple[PreparedArticle, list[list[float]]]] = []
         while self._open:
+            if any(item == 0 for claim in self._claims for item, _inp in claim):
+                break
             row = self._vectors[0]
             if any(vector is None for vector in row):
                 break
@@ -307,6 +413,7 @@ class ArticleFeed:
             vectors = self._vectors.pop(0)
             self._filled -= len(vectors)
             done.append((prepared, [vector for vector in vectors if vector is not None]))
+            self._claims = [[(item - 1, inp) for item, inp in claim] for claim in self._claims]
         return done
 
 

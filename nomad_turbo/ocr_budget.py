@@ -2,9 +2,11 @@
 
 The OCR process reads one number from the state directory and parks workers
 down to that number at the next page. The Settings control can lower that
-number, and the next page uses it. Qdrant writes, an optimizer pass, and
-a 429 or 503 still win. A quiet collection gives the cores back, up to the
-number the control allows. Two threads stay free.
+number, and the next page uses it. A long ZIM embed lowers it only while
+that embed is running. When the embed is idle, the control's number is used
+again. Qdrant writes, an optimizer pass, and a 429 or 503 still win. A quiet
+collection gives the cores back, up to the number the control allows. Two
+threads stay free. The reader still leaves cores other programs are using.
 """
 
 from __future__ import annotations
@@ -158,7 +160,7 @@ def long_zim_worker_cap(allowance: int) -> int:
 
 
 def apply_long_zim_cap(cap: int, allowance: int, long_zim: bool) -> int:
-    """Leave a quiet cap alone. A long ZIM publishes a lower one."""
+    """Leave a quiet cap alone. A long ZIM that is embedding publishes a lower one."""
     if not long_zim:
         return int(cap)
     return min(int(cap), long_zim_worker_cap(allowance))
@@ -281,10 +283,11 @@ def current_cap(cpus: int | None = None) -> int:
     with _lock:
         stalled = time.monotonic() < _state.stalled_until
         host = _cpus if cpus is None else max(1, int(cpus))
+        embedding = _state.embed > 0
         cap = cpu_ocr_cap(
             host,
             share=_state.share,
-            embed=_state.embed > 0,
+            embed=embedding,
             upserts=_state.upserts > 0,
             ready=_state.ready,
             status=_state.status,
@@ -296,7 +299,9 @@ def current_cap(cpus: int | None = None) -> int:
             chosen = allowance
         else:
             chosen = min(allowance, max(1, int(_worker_max)))
-        return apply_long_zim_cap(min(cap, chosen), allowance, _state.long_zim)
+        # The long-ZIM cut is only for an embed that is running. An idle
+        # machine keeps the slider. The reader still yields to other CPU.
+        return apply_long_zim_cap(min(cap, chosen), allowance, _state.long_zim and embedding)
 
 
 def publish(path: Path | None = None) -> int:

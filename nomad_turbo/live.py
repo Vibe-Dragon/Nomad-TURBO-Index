@@ -93,6 +93,7 @@ class Reading:
     optimize_live: tuple | None = None
     facts: ButtonFacts = field(default_factory=ButtonFacts)
     painted_at: float = 0.0
+    document_run: object = None
 
 
 class LiveBoard:
@@ -252,6 +253,37 @@ def _call(session, name: str, default=None):
     return getter()
 
 
+def _pace(window, name: str):
+    """One pace counter on the window. The publisher thread is the only writer."""
+    from nomad_turbo.progress import CountPace
+
+    pace = getattr(window, name, None)
+    if pace is None:
+        pace = CountPace()
+        setattr(window, name, pace)
+    return pace
+
+
+def _library_running(snap) -> bool:
+    files = [] if snap is None else list(getattr(snap, "files", []) or [])
+    return any(getattr(item, "state", "") == "running" for item in files)
+
+
+def _with_documents(window, snap, groups, embedding):
+    """File counts and the document pace. The size bar is folded here, once."""
+    from nomad_turbo.progress import fold_document_tally, sample_document_run
+
+    run = sample_document_run(
+        groups,
+        embedding,
+        done_pace=_pace(window, "_document_pace"),
+        chunk_pace=_pace(window, "_document_chunk_pace"),
+        now=time.monotonic(),
+        library_running=_library_running(snap),
+    )
+    return fold_document_tally(snap, run), run
+
+
 def _running_source(snap, lane, embedding) -> str:
     from nomad_turbo.queue_view import pinned_files, running_column
 
@@ -378,7 +410,8 @@ def collect_reading(window) -> Reading:
     if book is not None:
         snap = book.pulse() if hasattr(book, "pulse") else book.snapshot()
     items, groups, doc_sig, row_snaps, epoch = _copy_library(window, session, book, snap)
-    queue_open = getattr(window, "queue_window", None) is not None
+    snap, document_run = _with_documents(window, snap, groups, embedding)
+    queue_open = bool(getattr(window, "_queue_visible", False))
     open_files = ()
     if queue_open and book is not None and hasattr(book, "open_snaps"):
         open_files = tuple(book.open_snaps())
@@ -443,6 +476,7 @@ def collect_reading(window) -> Reading:
         optimize_live=optimize_live,
         facts=button_facts(window),
         painted_at=time.monotonic(),
+        document_run=document_run,
     )
 
 
@@ -666,6 +700,14 @@ def _workload_main(tasks, results, stops, extra_env, sys_path) -> None:
             ).start()
 
 
+class WorkloadTimedOut(TimeoutError):
+    """The child did not finish the call before the parent's deadline.
+
+    Raised in the parent only. A TimeoutError the child itself raised comes
+    back as that error, so a parent deadline stays its own case.
+    """
+
+
 class Workload:
     """One child process for embed, OCR, and other stalls. Spawn, so the window is not forked."""
 
@@ -748,7 +790,7 @@ class Workload:
                 kind, payload = box.get(timeout=0.2)
             except queue.Empty:
                 if deadline is not None and time.monotonic() >= deadline:
-                    raise TimeoutError("workload timed out")
+                    raise WorkloadTimedOut("workload timed out")
                 continue
             if kind == "status":
                 if on_status is not None:

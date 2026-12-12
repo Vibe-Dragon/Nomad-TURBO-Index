@@ -7,7 +7,7 @@ import re
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from nomad_turbo.catalog import CatalogRow, origin_for, row_color, status_word
 from nomad_turbo.schedule import (
@@ -15,6 +15,10 @@ from nomad_turbo.schedule import (
     COL_ARTICLES_SORT,
     COL_ART_MIN,
     COL_ART_MIN_SORT,
+    COL_CHUNKS,
+    COL_CHUNKS_SORT,
+    COL_CHK_S,
+    COL_CHK_SORT,
     COL_EMBEDDED,
     COL_ETA,
     COL_ETA_SORT,
@@ -640,10 +644,10 @@ class ProgressBook:
                 self.bad = 0
 
     def open_snaps(self, now: float | None = None) -> list[FileSnap]:
-        """Unfinished files, for the Queue window. Indexed files stay out.
+        """Unfinished files, for the Queue page. Indexed files stay out.
 
         The window tick still paints only the running rows in the file list.
-        The queue asks for this shorter set when its window is open.
+        The queue asks for this shorter set while its page is showing.
         """
         moment = time.monotonic() if now is None else now
         with self._lock:
@@ -1280,18 +1284,205 @@ def _file_snap(row: _Row, _moment: float) -> FileSnap:
     )
 
 
-def format_run_stats(phase: str, elapsed: int | None, snap: BoardSnap | None) -> str:
-    """The line under the progress bar. Skipped and bad stay hidden until a run."""
+@dataclass(frozen=True)
+class DocumentRun:
+    """Inner documents beside the library book. Rates belong to the document being stored."""
+
+    done: int = 0
+    total: int = 0
+    waiting: int = 0
+    virtual: str = ""
+    name: str = ""
+    chunks: int = 0
+    chunks_per_second: float | None = None
+    eta_seconds: int | None = None
+    active: bool = False
+    library_running: bool = False
+
+
+class CountPace:
+    """A rising count over time. A new series, or a drop, starts the pace over."""
+
+    def __init__(self) -> None:
+        self._rate = RateTracker()
+        self._value: float | None = None
+        self._series = ""
+
+    def clear(self) -> None:
+        self._rate = RateTracker()
+        self._value = None
+        self._series = ""
+
+    def observe(self, series: str, value: int, now: float | None = None) -> float | None:
+        """Units per second. None until two samples are at least a second apart."""
+        if not series:
+            self.clear()
+            return None
+        moment = time.monotonic() if now is None else now
+        current = max(0, int(value))
+        if series != self._series or self._value is None or current < self._value:
+            self._rate = RateTracker()
+            self._series = series
+            self._value = current
+            self._rate.push(moment, float(current))
+            return None
+        last = self._rate.samples[-1][0] if self._rate.samples else None
+        if current != self._value or last != moment:
+            self._rate.push(moment, float(current))
+            self._value = current
+        per = self._rate.per_second()
+        if not per:
+            return None
+        return per
+
+
+def _document_face(embedding) -> tuple[str, int, str]:
+    """File-list source, chunk count, and display name. Empty when nothing is stored."""
+    if not isinstance(embedding, dict):
+        return "", 0, ""
+    from nomad_turbo.zimdocs import virtual_from_embedding
+
+    virtual = virtual_from_embedding(str(embedding.get("source") or ""))
+    if not virtual:
+        return "", 0, ""
+    chunks = max(0, int(embedding.get("chunks") or 0))
+    name = str(embedding.get("title") or "")
+    if not name:
+        name = virtual.split("\n")[-1].rsplit("/", 1)[-1]
+    return virtual, chunks, name
+
+
+def build_document_run(
+    groups,
+    embedding,
+    *,
+    library_running: bool,
+    chunks_per_second: float | None = None,
+    eta_seconds: int | None = None,
+) -> DocumentRun:
+    """File counts from closed lists, and the face that is being stored."""
+    from nomad_turbo.zimdocs import document_tally
+
+    tally = document_tally(groups)
+    virtual, chunks, name = _document_face(embedding)
+    waiting = tally.waiting
+    active = bool(virtual) or (waiting > 0 and not library_running)
+    return DocumentRun(
+        done=tally.done,
+        total=tally.total,
+        waiting=waiting,
+        virtual=virtual,
+        name=name,
+        chunks=chunks,
+        chunks_per_second=chunks_per_second if virtual else None,
+        eta_seconds=eta_seconds if waiting else None,
+        active=active,
+        library_running=bool(library_running),
+    )
+
+
+def sample_document_run(
+    groups,
+    embedding,
+    *,
+    done_pace: CountPace,
+    chunk_pace: CountPace,
+    now: float,
+    library_running: bool,
+) -> DocumentRun:
+    """One sample of document pace. The caller keeps the pace objects."""
+    from nomad_turbo.zimdocs import document_tally
+
+    tally = document_tally(groups)
+    docs_rate = done_pace.observe("done", tally.done, now=now) if tally.total else done_pace.observe("", 0, now=now)
+    eta = int(tally.waiting / docs_rate) if tally.waiting and docs_rate else None
+    virtual, chunks, _name = _document_face(embedding)
+    chunk_rate = chunk_pace.observe(virtual, chunks, now=now) if virtual else chunk_pace.observe("", 0, now=now)
+    return build_document_run(
+        groups,
+        embedding,
+        library_running=library_running,
+        chunks_per_second=chunk_rate,
+        eta_seconds=eta,
+    )
+
+
+def fold_document_tally(snap: BoardSnap | None, run: DocumentRun | None) -> BoardSnap | None:
+    """Add closed inner documents to the file count. The size bar stays a size bar.
+
+    A library that is finished still has documents left. That bar must not say
+    the work is over.
+    """
+    if snap is None or run is None or int(run.total or 0) <= 0:
+        return snap
+    text = snap.overall_text
+    waiting = int(run.waiting or 0)
+    if waiting > 0 and "nothing left to index" in text:
+        noun = "document" if waiting == 1 else "documents"
+        left = f"{waiting:,} {noun} left"
+        if run.eta_seconds is not None:
+            text = f"100% of library size · {left} · about {format_eta(run.eta_seconds)}"
+        else:
+            text = f"100% of library size · {left} · ETA measuring"
+    return replace(
+        snap,
+        done_files=int(snap.done_files) + int(run.done),
+        total_files=int(snap.total_files) + int(run.total),
+        overall_text=text,
+    )
+
+
+def overlay_document_columns(values: tuple, *, chunks: int, chunks_per_second: float | None) -> tuple:
+    """Chunk count and chk/s for one inner document.
+
+    A text document has no page total, so ETA stays measuring until OCR pages
+    replace it. The column titles stay as they are.
+    """
+    out = list(values)
+    count = max(0, int(chunks or 0))
+    if count:
+        out[COL_CHUNKS] = f"{count:,}"
+        out[COL_CHUNKS_SORT] = count
+    if chunks_per_second:
+        out[COL_CHK_S] = pace_text(True, chunks_per_second)
+        out[COL_CHK_SORT] = int(round(chunks_per_second))
+    if not out[COL_ETA] or out[COL_ETA] == "—":
+        out[COL_ETA] = "measuring"
+    return tuple(out)
+
+
+def format_run_stats(
+    phase: str,
+    elapsed: int | None,
+    snap: BoardSnap | None,
+    documents: DocumentRun | None = None,
+    pages_per_minute: float | None = None,
+) -> str:
+    """The line under the progress bar. Skipped and bad stay hidden until a run.
+
+    While inner documents are the work, their page rate, chunk rate, and ETA
+    replace a library rate that is no longer moving.
+    """
     parts: list[str] = []
     active = phase in ("waiting", "running", "done", "stopped", "error")
+    document_line = (
+        documents is not None and documents.active and not documents.library_running
+    )
     if elapsed is not None and active:
         parts.append("Elapsed " + (format_eta(elapsed) if elapsed else "0s"))
     if snap is not None:
         parts.append(f"{snap.done_files} / {snap.total_files} files done")
-        if snap.articles_per_second:
+        if not document_line and snap.articles_per_second:
             parts.append(f"{snap.articles_per_second * 60:,.0f} articles/min")
-        if snap.chunks_per_second:
+        if not document_line and snap.chunks_per_second:
             parts.append(f"{snap.chunks_per_second * 60:,.0f} chunks/min")
+        if document_line:
+            if pages_per_minute:
+                parts.append(f"{pages_per_minute:,.0f} pages/min")
+            if documents.chunks_per_second:
+                parts.append(f"{documents.chunks_per_second * 60:,.0f} chunks/min")
+            if documents.eta_seconds is not None:
+                parts.append("about " + format_eta(documents.eta_seconds))
         if snap.chunks_stored:
             parts.append(f"{snap.chunks_stored:,} chunks stored")
         if active:

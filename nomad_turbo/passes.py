@@ -252,20 +252,101 @@ def load_words() -> set[str]:
     return _WORDS
 
 
+def _line_has_dictionary_word(line: str, words: set[str]) -> bool:
+    for token in _WORD.findall(line):
+        if len(token) >= 4 and token.lower() in words:
+            return True
+    return False
+
+
+def drop_noise_lines(text: str, words: set[str]) -> str:
+    """Drop lines that have no dictionary word, once the page has one.
+
+    The word has to be four letters or more. A caption that has such a word
+    stays. A diagram made of part numbers and short callouts has none, so
+    the page is returned as it was recognized. This does not draw the page.
+    """
+    raw = text or ""
+    lines = raw.splitlines()
+    if not any(_line_has_dictionary_word(line, words) for line in lines):
+        return raw
+    return "\n".join(line for line in lines if _line_has_dictionary_word(line, words))
+
+
+def _gap_is_space(gap: str) -> bool:
+    return gap != "" and gap.strip() == ""
+
+
+def _number_token(token: str) -> bool:
+    return re.fullmatch(r"\d+(?:[.,]\d+)?", token) is not None
+
+
+def _rewrite_measures(text: str) -> str:
+    """On a scan, `5 1b` is `5 lb` and `5to 10` is `5 to 10`.
+
+    `1b` changes only when the previous token is a whole number and the
+    characters between them are spaces. `15 lb` has no `1b` token. A token
+    of digits plus `to` splits only when the next token is a number.
+    """
+    matches = list(_WORD.finditer(text or ""))
+    if not matches:
+        return text or ""
+    parts: list[str] = []
+    cursor = 0
+    for index, match in enumerate(matches):
+        token = match.group(0)
+        replacement = token
+        if token in {"1b", "1bs"} and index:
+            previous = matches[index - 1]
+            gap = text[previous.end(): match.start()]
+            if previous.group(0).isdigit() and _gap_is_space(gap):
+                replacement = "lbs" if token == "1bs" else "lb"
+        elif (
+            len(token) > 2
+            and token.endswith("to")
+            and token[:-2].isdigit()
+            and index + 1 < len(matches)
+            and _number_token(matches[index + 1].group(0))
+        ):
+            replacement = f"{token[:-2]} to"
+        parts.append(text[cursor:match.start()])
+        parts.append(replacement)
+        cursor = match.end()
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
+def _hyphen_tail(text: str, start: int) -> bool:
+    """True when the nearest character before this token is a hyphen.
+
+    A line break may sit between the hyphen and the tail (`Par-\\ntially`).
+    Spaces there still count as a hyphen tail. A word that merely follows
+    another word does not.
+    """
+    index = start - 1
+    while index >= 0 and text[index].isspace():
+        index -= 1
+    return index >= 0 and text[index] in {"-", "\u00ad"}
+
+
 def merge_page(layer: str, ocr: str, words: set[str] | None = None) -> str:
     """Keep the text layer. Append OCR words it does not already have.
 
     A word within one edit of a layer word is dropped, so a misread does not
     sit beside the real spelling. An unknown word is kept, including a place
     name. A page with no text layer is corrected only when one dictionary
-    word is within one edit.
+    word is within one edit. The scan-only repairs (a hyphen tail, `1b`,
+    digits glued to `to`, and a noise line) run on that empty-layer text
+    and do not rewrite a page that already has a layer.
     """
     written = (layer or "").strip()
     seen = (ocr or "").strip()
     if not seen:
         return written
     if not written:
-        return correct_scan(seen, words if words is not None else load_words())
+        dictionary = words if words is not None else load_words()
+        repaired = _rewrite_measures(drop_noise_lines(seen, dictionary))
+        return correct_scan(repaired, dictionary)
     buckets = _length_buckets(_WORD.findall(written.lower()))
     kept: list[str] = []
     for match in _WORD.finditer(seen):
@@ -281,10 +362,18 @@ def merge_page(layer: str, ocr: str, words: set[str] | None = None) -> str:
 
 
 def correct_scan(text: str, words: set[str]) -> str:
-    """Fix a lowercase word on a scan when the dictionary has one neighbor."""
+    """Fix a lowercase word on a scan when the dictionary has one neighbor.
+
+    A hyphen tail is the second half of a word the line broke (`va-riety`).
+    It is left as read. A digit, a leading capital, and a word shorter than
+    five letters stay out of the dictionary pass. Two neighbors also stay.
+    """
+    source = text or ""
 
     def replace(match: re.Match[str]) -> str:
         token = match.group(0)
+        if _hyphen_tail(source, match.start()):
+            return token
         if any(char.isdigit() for char in token) or token[:1].isupper() or len(token) < 5:
             return token
         lowered = token.lower()
@@ -300,7 +389,7 @@ def correct_scan(text: str, words: set[str]) -> str:
             return found[0]
         return token
 
-    return _WORD.sub(replace, text or "")
+    return _WORD.sub(replace, source)
 
 
 def _length_buckets(tokens: list[str]) -> dict[int, list[str]]:

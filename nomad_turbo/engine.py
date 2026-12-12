@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import queue
 import re
 import stat
@@ -57,9 +58,12 @@ from nomad_turbo.runtime import (
     active_embeds,
     ChunkRejected,
     ChunkTimedOut,
+    WorkloadEmbedStalled,
     container_ocr_env,
     embed,
+    embed_run_end,
     host_to_container,
+    nomic_token_count,
     list_jobs,
     queue_is_paused,
     queuectl,
@@ -211,22 +215,99 @@ def _note_downloads(install: Install, known: bool | None = None) -> tuple[bool, 
         return False, now - _last_download_at
 
 
-def _io_pressure() -> tuple[float, float]:
+_io_seen: dict[str, tuple[float, int]] = {}
+_qdrant_source: str | None = None
+_qdrant_source_ready = False
+
+
+def _qdrant_source_path() -> str | None:
+    """Host directory of the Qdrant storage mount. Cached. Failure leaves the ledger device."""
+    global _qdrant_source, _qdrant_source_ready
+    if _qdrant_source_ready:
+        return _qdrant_source
+    _qdrant_source_ready = True
+    _qdrant_source = None
     try:
-        text = Path("/proc/pressure/io").read_text()
+        from nomad_turbo.host import qdrant_storage_source
+        from nomad_turbo.qdrant_status import _docker, find_qdrant_container
+
+        name = find_qdrant_container()
+        if not name:
+            return None
+        raw = _docker("inspect", name)
+        _qdrant_source = qdrant_storage_source(raw) if raw else None
+    except Exception:
+        log.exception("could not find the Qdrant data directory")
+        _qdrant_source = None
+    return _qdrant_source
+
+
+def _device_util_now(name: str | None, stats: str, now: float) -> float | None:
+    from nomad_turbo.host import disk_io_ms
+
+    if not name:
+        return None
+    ms = disk_io_ms(stats, name)
+    prev = _io_seen.get(name)
+    if ms is not None:
+        _io_seen[name] = (now, ms)
+    if prev is None or ms is None:
+        return None
+    return _rules().device_util(prev[1], ms, now - prev[0])
+
+
+def _sample_write_pressure(install: Install) -> tuple[float | None, bool]:
+    """Utilization of the write device, and whether the library device is busy.
+
+    The library flag is reported and then ignored by the wait decision.
+    A missing Qdrant mount leaves the ledger device, which is the same disk
+    when both live on the root filesystem.
+    """
+    from nomad_turbo.host import device_for_mount
+
+    try:
+        info = Path("/proc/self/mountinfo").read_text()
     except OSError:
-        return 0.0, 0.0
-    return _rules().parse_io_pressure(text)
+        info = ""
+    try:
+        stats = Path("/proc/diskstats").read_text()
+    except OSError:
+        stats = ""
+    now = time.monotonic()
+    names: list[str] = []
+    ledger = device_for_mount(str(state_dir()), info)
+    if ledger:
+        names.append(ledger)
+    qdrant_path = _qdrant_source_path()
+    if qdrant_path:
+        qdrant = device_for_mount(qdrant_path, info)
+        if qdrant and qdrant not in names:
+            names.append(qdrant)
+    known = [item for item in (_device_util_now(name, stats, now) for name in names) if item is not None]
+    write_util = max(known) if known else None
+    library_name = device_for_mount(str(install.storage_host), info) if install.storage_host else None
+    library_util = _device_util_now(library_name, stats, now)
+    return write_util, bool(_rules().device_is_stalled(library_util))
 
 
 def _library_hold(install: Install, downloads_pending: bool | None = None) -> str:
     pending, age = _note_downloads(install, downloads_pending)
-    some, full = _io_pressure()
-    return _rules().write_hold(
+    early = _rules().write_hold(
         downloads_pending=pending,
         seconds_since_download=age,
-        io_some_avg10=some,
-        io_full_avg10=full,
+        io_some_avg10=0,
+        io_full_avg10=0,
+    )
+    if early:
+        return early
+    write_util, library_busy = _sample_write_pressure(install)
+    return _rules().write_hold(
+        downloads_pending=False,
+        seconds_since_download=age,
+        io_some_avg10=0,
+        io_full_avg10=0,
+        write_device_util=write_util,
+        library_read_busy=library_busy,
     )
 
 
@@ -362,7 +443,7 @@ def _wait_to_write(
         segment = _segment_hold(install)
         library = _library_hold(install, known)
         known = None
-        reason = segment or library
+        reason = _rules().knowledge_write_hold(segment, library)
         if not reason:
             if _hold_announced:
                 _announce_hold(session, "")
@@ -477,7 +558,16 @@ class FileWork:
     document_path: str = ""
     # Index of the last committed HTML entry in iterByPath order.
     # Absent on a checkpoint that only has a path.
+    # In cluster order this stays the frozen prefix, not the last article.
     dirent: int | None = None
+    # HTML walks in cluster order and skips dirents already stored.
+    cluster_order: bool = False
+    # Path-order dirent frozen when cluster order starts. None means no prefix.
+    prefix_dirent: int | None = None
+    # True once the prefix must not be moved up to a later article path.
+    prefix_trusted: bool = False
+    # Dirents stored past the prefix, flushed when a slice is published.
+    pending_dirents: list[int] = field(default_factory=list)
 
 
 def _checkpoint_file(source: str) -> Path:
@@ -493,6 +583,35 @@ def _read_checkpoint(source: str) -> dict | None:
     if not path.exists():
         return None
     return json.loads(path.read_text())
+
+
+def _cluster_html(work: FileWork) -> bool:
+    return bool(getattr(work, "cluster_order", False)) and (getattr(work, "zim_pass", None) or "html") == "html"
+
+
+def _dirent_bits_file(source: str) -> Path:
+    """Append-only dirents past the frozen prefix. The id matches the checkpoint."""
+    return _checkpoint_file(source).with_suffix(".dirents")
+
+
+def _checkpoint_cursor(work: FileWork) -> dict:
+    """Dirent fields for this checkpoint. Text and OCR passes omit them.
+
+    Cluster order freezes the prefix. The last article path is not that cursor.
+    """
+    html = (getattr(work, "zim_pass", None) or "html") == "html"
+    if not html:
+        return {}
+    if _cluster_html(work) and getattr(work, "prefix_trusted", False):
+        saved = {"order": "cluster"}
+        prefix = getattr(work, "prefix_dirent", None)
+        if isinstance(prefix, int) and not isinstance(prefix, bool) and prefix >= 0:
+            saved["prefix_dirent"] = prefix
+            saved["dirent"] = prefix
+        return saved
+    if checkpoint_dirent({"dirent": getattr(work, "dirent", None)}, work.path) is None:
+        return {}
+    return {"dirent": work.dirent}
 
 
 def _write_checkpoint(work: FileWork) -> None:
@@ -517,12 +636,7 @@ def _write_checkpoint(work: FileWork) -> None:
                 "doc_skipped": list(getattr(work, "doc_skipped", []) or []),
                 "skipped": int(work.skipped or 0),
                 "bad": int(work.bad or 0),
-                **(
-                    {}
-                    if (getattr(work, "zim_pass", None) or "html") != "html"
-                    or checkpoint_dirent({"dirent": getattr(work, "dirent", None)}, work.path) is None
-                    else {"dirent": work.dirent}
-                ),
+                **_checkpoint_cursor(work),
             }
         )
     )
@@ -572,6 +686,33 @@ def checkpoint_dirent(saved: dict | None, path: str | None) -> int | None:
     if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
         return None
     return raw
+
+
+def note_cluster_prefix(work: FileWork, event: dict) -> bool:
+    """Freeze the path-order prefix. Later articles do not move it.
+
+    The article and chunk counts stay where they are. A crash before the next
+    slice still resumes from this prefix.
+    """
+    if not _cluster_html(work):
+        return False
+    raw = event.get("dirent")
+    if raw is None:
+        prefix = None
+    elif isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+        prefix = raw
+    else:
+        return False
+    same = bool(getattr(work, "prefix_trusted", False)) and getattr(work, "prefix_dirent", None) == prefix
+    work.prefix_dirent = prefix
+    work.prefix_trusted = True
+    if prefix is not None:
+        work.dirent = prefix
+    if same:
+        return False
+    _write_checkpoint(work)
+    log.info("%s cluster prefix is %s", Path(work.source).name, "none" if prefix is None else prefix)
+    return True
 
 
 def note_resume_cursor(work: FileWork, event: dict) -> bool:
@@ -1626,12 +1767,48 @@ def _commit_document(work: FileWork, session: Session | None, article: dict, new
     _finish_document_path(work, session, path, skipped=skipped)
 
 
+def _flush_pending_dirents(work: FileWork) -> None:
+    """Append dirents past the prefix. The checkpoint is written after this.
+
+    A crash before this append replays the slice. The point ids are the same.
+    Dirents already covered by the prefix are not written again.
+    """
+    pending = list(getattr(work, "pending_dirents", None) or [])
+    work.pending_dirents = []
+    if not pending:
+        return
+    prefix = getattr(work, "prefix_dirent", None)
+    frozen = prefix if isinstance(prefix, int) and not isinstance(prefix, bool) and prefix >= 0 else None
+    extra: list[int] = []
+    for raw in pending:
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            continue
+        if frozen is not None and raw <= frozen:
+            continue
+        extra.append(int(raw))
+    if not extra:
+        return
+    import os
+    import struct
+
+    path = _dirent_bits_file(work.source)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("ab") as handle:
+        handle.write(struct.pack("<" + "I" * len(extra), *extra))
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
 def _publish_slice(work: FileWork, session: Session | None) -> None:
     """Write one slice's checkpoint, status, and progress file.
 
     Counts for every article in the slice are already in memory. A crash
     before this write resumes at the previous checkpoint and replays the slice.
+    Cluster order records the new dirents first, then the counts. A crash in
+    between skips that already-stored slice instead of embedding it twice.
     """
+    if _cluster_html(work):
+        _flush_pending_dirents(work)
     _write_checkpoint(work)
     _status(file=work.source, articles=work.articles, chunks=work.chunks)
     _report(session, work, "running")
@@ -1655,7 +1832,15 @@ def _commit_article(
     work.articles = int(article["index"])
     work.path = article.get("path")
     raw_dirent = article.get("dirent")
-    if isinstance(raw_dirent, int) and not isinstance(raw_dirent, bool) and raw_dirent >= 0:
+    if _cluster_html(work):
+        # The prefix stays put. This dirent is stored only after the upsert.
+        if isinstance(raw_dirent, int) and not isinstance(raw_dirent, bool) and raw_dirent >= 0:
+            pending = getattr(work, "pending_dirents", None)
+            if pending is None:
+                work.pending_dirents = []
+                pending = work.pending_dirents
+            pending.append(int(raw_dirent))
+    elif isinstance(raw_dirent, int) and not isinstance(raw_dirent, bool) and raw_dirent >= 0:
         work.dirent = raw_dirent
     work.touched = True
     if getattr(work, "pass_total", None):
@@ -1696,10 +1881,11 @@ def _store_ready(
 ) -> None:
     """Upsert one slice, commit its hashes once, then save that slice once.
 
-    The embed of the next slice overlaps this call. The call after that waits
-    until this one returns, so a second upsert is not in flight. A crash
-    before the hash commit replays this slice. The checkpoint is the last
-    article, written after the commit.
+    Embedding continues while this call runs, up to the unstored cap. A second
+    upsert is not in flight: the one worker finishes this slice, its hash
+    commit, and its checkpoint before the next slice. A crash before the hash
+    commit replays this slice. The checkpoint is the last article, written
+    after the commit.
     """
     staged: list[tuple[PreparedArticle, list[dict]]] = []
     flat: list[dict] = []
@@ -1810,6 +1996,9 @@ def _prepare_article(install: Install, work: FileWork, article: dict, seen: set[
         section.meta["active"] = work.point_active
     if prints is not None and not article.get("skip") and plain:
         prints.keep(plain)
+    # Count while the article is read, so the later sort does not stop the card.
+    for text in prepared.inputs:
+        nomic_token_count(text)
     return prepared
 
 
@@ -1827,21 +2016,81 @@ def _load_point_active(install: Install, work: FileWork) -> None:
 
 
 class _UpsertPipe:
-    """One stored batch may overlap the next embed call. Checkpoints stay in order."""
+    """One upsert at a time. Finished slices wait here, and the embed loop does not.
+
+    submit returns while the previous slice is still being written. The single
+    worker finishes that slice, its hash commit, and its checkpoint before it
+    starts the next. A failed slice sets an error; later queued slices are not
+    written, so a crash window stays one slice.
+    """
 
     def __init__(self) -> None:
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="turbo-upsert")
-        self._future = None
+        self._lock = threading.Lock()
+        self._cv = threading.Condition(self._lock)
+        self._pending = 0
+        self._error: BaseException | None = None
+        self._failed = False
+
+    def unstored(self) -> int:
+        """Slices that already have vectors and have not finished upserting."""
+        with self._lock:
+            return self._pending
 
     def submit(self, fn) -> None:
-        self.retire()
-        self._future = self._executor.submit(fn)
+        with self._lock:
+            if self._error is not None:
+                error = self._error
+                self._error = None
+                raise error
+            self._pending += 1
+
+        def wrapped() -> None:
+            try:
+                with self._lock:
+                    failed = self._failed
+                if not failed:
+                    fn()
+            except BaseException as exc:
+                with self._lock:
+                    self._failed = True
+                    if self._error is None:
+                        self._error = exc
+                raise
+            finally:
+                with self._lock:
+                    self._pending -= 1
+                    self._cv.notify_all()
+
+        try:
+            self._executor.submit(wrapped)
+        except Exception:
+            with self._lock:
+                self._pending -= 1
+                self._cv.notify_all()
+            raise
 
     def retire(self) -> None:
-        future = self._future
-        self._future = None
-        if future is not None:
-            future.result()
+        with self._lock:
+            while self._pending:
+                self._cv.wait()
+            error = self._error
+            self._error = None
+        if error is not None:
+            raise error
+
+    def wait_for_room(self, pause: float = 0.05) -> None:
+        """Wait until an upsert finishes or the pause elapses. A failure is raised."""
+        with self._lock:
+            if self._error is not None:
+                error = self._error
+                self._error = None
+                raise error
+            self._cv.wait(timeout=pause)
+            if self._error is not None:
+                error = self._error
+                self._error = None
+                raise error
 
     def close(self) -> None:
         try:
@@ -2174,6 +2423,55 @@ def _index_pending_document(install: Install, pool, stop: threading.Event, sessi
     return True
 
 
+def _arm_cluster_order(work: FileWork) -> None:
+    """HTML resumes in cluster order. A count with no path stays on the path skip.
+
+    An older checkpoint's dirent is the prefix until the extractor checks the path.
+    A checkpoint that already says cluster keeps that frozen prefix.
+    """
+    work.cluster_order = False
+    work.prefix_trusted = False
+    work.pending_dirents = []
+    name = getattr(work, "zim_pass", None) or "html"
+    if name != "html":
+        return
+    if int(work.articles or 0) > 0 and not (work.path or ""):
+        return
+    saved = _read_checkpoint(work.source) or {}
+    work.cluster_order = True
+    if str(saved.get("order") or "") == "cluster":
+        raw = saved.get("prefix_dirent")
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            raw = saved.get("dirent")
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+            work.prefix_dirent = raw
+            work.dirent = raw
+        else:
+            work.prefix_dirent = None
+        work.prefix_trusted = True
+        return
+    current = getattr(work, "dirent", None)
+    if isinstance(current, int) and not isinstance(current, bool) and current >= 0:
+        work.prefix_dirent = current
+    else:
+        work.prefix_dirent = None
+
+
+def cluster_extract_args(work: FileWork) -> dict:
+    """Flags for one cluster-order HTML walk. Empty for every other pass."""
+    if not _cluster_html(work):
+        return {}
+    trusted = bool(getattr(work, "prefix_trusted", False))
+    prefix = getattr(work, "prefix_dirent", None)
+    usable = isinstance(prefix, int) and not isinstance(prefix, bool) and prefix >= 0
+    return {
+        "cluster_order": True,
+        "prefix_trusted": trusted,
+        "prefix_dirent": prefix if trusted and usable else None,
+        "dirent_bits": f"/turbo-state/checkpoints/{_dirent_bits_file(work.source).name}",
+    }
+
+
 def _index_zim(
     install: Install,
     pool: EmbedPool,
@@ -2237,13 +2535,26 @@ def _index_zim(
             "Documents inside %s are listed and read after every ZIM's pages and every upload are stored.",
             Path(work.source).name,
         )
+    _arm_cluster_order(work)
+    cluster_args = cluster_extract_args(work)
+    trusted = bool(cluster_args.get("prefix_trusted"))
+    if cluster_args:
+        log.info(
+            "%s cluster order, prefix %s",
+            Path(work.source).name,
+            work.prefix_dirent if trusted else "from the checkpoint path",
+        )
     proc = start_extract(
         install,
         str(work.host),
         0 if after_path else work.articles,
         after_path,
         work.articles,
-        after_dirent=getattr(work, "dirent", None) if after_path else None,
+        after_dirent=None if trusted else (getattr(work, "dirent", None) if after_path else None),
+        cluster_order=bool(cluster_args.get("cluster_order")),
+        prefix_dirent=cluster_args.get("prefix_dirent"),
+        prefix_trusted=trusted,
+        dirent_bits=cluster_args.get("dirent_bits"),
         quality=_ocr_quality(session, install),
         spill_id=spill["id"],
         zim_pass=zim_pass,
@@ -2318,7 +2629,12 @@ def _index_zim(
             if not str(line).strip():
                 continue
             event = json.loads(line)
+            if event.get("type") == "prefix":
+                note_cluster_prefix(work, event)
+                continue
             if event.get("type") == "cursor":
+                if _cluster_html(work):
+                    continue
                 if note_resume_cursor(work, event):
                     _write_checkpoint(work)
                     log.info("%s resume cursor is dirent %s", Path(work.source).name, work.dirent)
@@ -2453,6 +2769,86 @@ _ZIM_QUIET_SECONDS = 30
 # answer limit and still move the row.
 EMBED_SLICE = 2048
 
+# Slices that already have vectors, plus embed requests already accepted,
+# share this cap. It does not grow with the file. One request is posted
+# before the previous one returns whenever the cap still has room, so the
+# embed server is not left with nothing to run. Sixteen is a fixed lead:
+# on a fast file one slice is only a few seconds, and a disk-busy pause of
+# about a minute still has an embed in flight when the pause begins. At
+# the cap the next embed waits until an upsert finishes. One upsert stays
+# in flight. The disk-busy pause itself is unchanged.
+UNSTORED_CAP = 16
+
+
+def embed_may_start(unstored: int, in_flight: int, cap: int = UNSTORED_CAP) -> bool:
+    """True when the next embed request may be accepted.
+
+    `unstored` is slices that already have vectors and have not finished
+    upserting. `in_flight` requests were already accepted and still have to
+    land. Both count, so a request that is still running cannot land past
+    the cap. At the cap this is false until an upsert finishes.
+    """
+    try:
+        pending = int(unstored) + int(in_flight)
+        limit = int(cap)
+    except (TypeError, ValueError):
+        return False
+    if limit < 1:
+        return False
+    return pending < limit
+
+
+def _held_slices(feed) -> int:
+    """Slices that have vectors and are still waiting to be queued for upsert.
+
+    Token order can embed a later article before the one in front of it.
+    Those vectors are not in the pipe yet. They count the same as a queued slice.
+    """
+    fn = getattr(feed, "open_vectors", None)
+    if not callable(fn):
+        return 0
+    try:
+        waiting = int(fn())
+    except (TypeError, ValueError):
+        return 0
+    if waiting <= 0:
+        return 0
+    return (waiting + EMBED_SLICE - 1) // EMBED_SLICE
+
+
+def _awaiting_slices(pipe, feed) -> int:
+    """Slices with vectors that have not finished upserting, queued or still in the feed."""
+    return _unstored_slices(pipe) + _held_slices(feed)
+
+
+def _unstored_slices(pipe) -> int:
+    """How many finished slices the pipe still has. A test double without the count is zero."""
+    fn = getattr(pipe, "unstored", None)
+    if not callable(fn):
+        return 0
+    try:
+        value = fn()
+    except Exception:
+        return 0
+    if type(value) is int:
+        return max(0, value)
+    return 0
+
+
+def _note_embed_phase(in_flight: int, unstored: int, cap: int, waiting: str) -> None:
+    """Leave the embed/store phase on tmpfs for a sampler.
+
+    The ledger and the checkpoints stay on the root disk. This write is a
+    few bytes in memory and is skipped when it cannot be stored.
+    """
+    path = Path("/dev/shm") / f"nomad-turbo-embed-phase-{os.getpid()}"
+    text = f"in_flight={int(in_flight)} unstored={int(unstored)} cap={int(cap)} waiting={waiting}\n"
+    try:
+        path.write_text(text)
+    except OSError:
+        return
+
+
 # One timed-out chunk is left unread. This many in a row, with nothing
 # embedded between them, means the embedder itself is not answering.
 EMBED_TIMEOUT_STREAK = 3
@@ -2524,16 +2920,16 @@ class _Ahead:
         self.quiet = time.monotonic()
         return True
 
-    def flush(self, feed) -> None:
+    def flush(self, feed, extra: int = 0) -> None:
         """Move prefetched articles onto the feed, up to one batch.
 
         A chunk the embedder rejects ends the call early. Articles already
         read for the next batch stay here until the feed has room, so that
         reject does not leave another full batch waiting behind this one.
+        `extra` lets one slice sit beside a width that is already in flight,
+        so the next request is posted before that width's last request returns.
         """
-        if feed._claim:
-            return
-        limit = max(1, int(self.width))
+        limit = max(1, int(self.width)) + max(0, int(extra))
         remain: list = []
         for index, item in enumerate(self.items):
             if feed.pending() >= limit:
@@ -2564,7 +2960,8 @@ def _release_stuck_embed() -> None:
     """End an embed that kept going after its server was dropped.
 
     A dead server used to be split into one retry per chunk. Replacing the
-    workload process ends that and leaves a fresh process for the next Start.
+    workload process ends that. Stop does this, and so does a parent embed
+    deadline when the child never answers.
     """
     from nomad_turbo.live import Workload
 
@@ -2579,16 +2976,57 @@ def _release_stuck_embed() -> None:
         log.warning("could not start a new workload process after stopping", exc_info=True)
 
 
-def _embed_texts(pool, install, texts: list[str], ahead: _Ahead | None):
-    """One embed request. The reader keeps going while the server works."""
+def _abandon_stuck_embed(pool) -> None:
+    """The child never answered. Drop the server, then replace the process.
+
+    Other calls still waiting on the old process see it stop and return.
+    The server goes first, so a live HTTP call fails before the process
+    is killed.
+    """
+    _drop_running_embed(pool)
+    _release_stuck_embed()
+
+
+def _wait_embed_future(future, ahead: _Ahead | None, pool, pause_for=None):
+    """Wait for one accepted embed. The reader keeps going while the server works.
+
+    None means the future is still running and `pause_for` asked the caller to
+    post another request first. A request that has already finished is returned
+    even when that pause is due.
+    """
+
+    def _yield_now() -> bool:
+        if future.done() or pause_for is None:
+            return False
+        try:
+            return bool(pause_for())
+        except Exception:
+            return False
+
     if ahead is None:
-        return embed(pool.urls[0], install.embed_model, texts)
-    future = ahead.executor.submit(embed, pool.urls[0], install.embed_model, texts)
+        while not future.done():
+            if _yield_now():
+                return None
+            time.sleep(0.02)
+        return future.result()
     while not future.done():
+        if _halt_reason(ahead.stop, ahead.retire, ahead.switch_check) == "stopped":
+            break
+        if _yield_now():
+            return None
         if not ahead.poll(0.05):
             break
+    if not future.done() and _halt_reason(ahead.stop, ahead.retire, ahead.switch_check) != "stopped" and _yield_now():
+        return None
     if future.done() or _halt_reason(ahead.stop, ahead.retire, ahead.switch_check) != "stopped":
-        return future.result()
+        while not future.done():
+            if _halt_reason(ahead.stop, ahead.retire, ahead.switch_check) == "stopped":
+                break
+            if _yield_now():
+                return None
+            time.sleep(0.02)
+        if future.done():
+            return future.result()
     if not future.done():
         _drop_running_embed(pool)
     try:
@@ -2606,12 +3044,44 @@ def _embed_texts(pool, install, texts: list[str], ahead: _Ahead | None):
         raise
 
 
-def _embed_width(install, pool, work, session, feed, pipe, seen, stop, retire, switch_check, width: int, ahead: _Ahead | None = None) -> bool:
+def _discard_flights(flights, ahead: _Ahead | None, pool) -> None:
+    """Finish requests that will not be stored. Their claims are dropped by the caller."""
+    for _texts, future, _token_mean, _slice_started in flights:
+        try:
+            _wait_embed_future(future, ahead, pool)
+        except Exception:
+            continue
+
+
+def _embed_width(
+    install,
+    pool,
+    work,
+    session,
+    feed,
+    pipe,
+    seen,
+    stop,
+    retire,
+    switch_check,
+    width: int,
+    ahead: _Ahead | None = None,
+    flight_pool=None,
+    flights=None,
+    keep_running: bool = False,
+) -> bool:
     """Embed up to `width` pending chunks, a few thousand at a time.
 
-    Auto still sees one sample for the whole width. A rejected chunk keeps
-    the vectors from the slices that already succeeded. When `ahead` is set,
+    The next slice is posted while the current request is still running,
+    unless the unstored cap is full. When an upsert finishes during that
+    request, the next slice is accepted before the request returns. Auto
+    still sees one sample for the whole width. A rejected chunk keeps the
+    vectors from the slices that already succeeded. When `ahead` is set,
     the next articles are read while a request is in flight.
+
+    `keep_running` carries the same flights into the next call. The last
+    request of this width stays accepted while that call posts the next
+    slice, so the embed server is not left idle at the boundary.
     """
     from nomad_turbo.ocr_budget import note_embed, note_zim_embed_call
 
@@ -2620,17 +3090,119 @@ def _embed_width(install, pool, work, session, feed, pipe, seen, stop, retire, s
     if ahead is not None:
         ahead.width = width
     sent = 0
+    posted = 0
     token_sum = 0
     started = time.monotonic()
     article_size = feed.span_article_size(width)
     noted_zim = False
     got_vectors = False
-    try:
-        note_embed(True)
-        while sent < width and feed.pending() > 0:
-            if _halt_reason(stop, retire, switch_check):
+    owns_pool = flight_pool is None
+    if flights is None:
+        flights = []
+    if owns_pool:
+        flight_pool = ThreadPoolExecutor(max_workers=max(1, UNSTORED_CAP), thread_name_prefix="turbo-embed-flight")
+
+    def _claimed() -> int:
+        return sum(len(item[0]) for item in flights)
+
+    def _halted() -> str | None:
+        return _halt_reason(stop, retire, switch_check)
+
+    def _can_post() -> bool:
+        """True when another slice can be accepted before the oldest one returns.
+
+        Flights carried in from the previous width do not spend this call's
+        budget. Otherwise the next slice waits until those flights finish
+        and the card reads 0% at the boundary.
+        """
+        if _halted():
+            return False
+        if posted >= width:
+            return False
+        if not embed_may_start(_awaiting_slices(pipe, feed), len(flights), UNSTORED_CAP):
+            return False
+        if feed.pending() - _claimed() > 0:
+            return True
+        # One prefetched slice can be staged beside a width already in flight.
+        if keep_running and ahead is not None and ahead.items:
+            return feed.pending() < width + EMBED_SLICE
+        return False
+
+    def _can_hand_off() -> bool:
+        """True when the next call should post while this width's last request runs.
+
+        A carried flight already covers a short width. Returning then would
+        spin and never store it. Hand off only after this call has accepted
+        a full width of its own.
+        """
+        if not keep_running or owns_pool or not flights or posted <= 0:
+            return False
+        if _halted():
+            return False
+        if posted < width:
+            return False
+        if feed.pending() - _claimed() > 0:
+            return True
+        return ahead is not None and bool(ahead.items)
+
+    def _pause_for() -> bool:
+        # Stop wins. The waiter drops the server instead of accepting more work.
+        if _halted() == "stopped":
+            return False
+        return _can_post() or _can_hand_off()
+
+    def _refuse(exc, texts, token_mean, slice_started) -> None:
+        if str(exc) == "stopped" or (stop is not None and stop.is_set()):
+            raise exc
+        elapsed = time.monotonic() - slice_started
+        _note_embed_call(
+            session,
+            width,
+            len(texts),
+            elapsed,
+            False,
+            kind,
+            feed.call_article_size() or article_size,
+            token_mean,
+        )
+        raise exc
+
+    def _skip_timed_out(exc) -> bool:
+        """Drop one claimed chunk and let the rest of the article continue."""
+        _discard_flights(flights[1:], ahead, pool)
+        flights.clear()
+        action, article_path = feed.drop_claimed(exc.index)
+        _publish_flight(session, work, feed)
+        name = Path(work.source).name
+        if action == "dropped":
+            _note_bad_chunk(work, session)
+            log.warning(
+                "skipping one chunk of %s (%s). The embedder timed out on it. The rest of that article continues.",
+                name,
+                article_path,
+            )
+        else:
+            log.warning(
+                "leaving one article of %s (%s) unread. The embedder timed out on it. The next article continues.",
+                name,
+                article_path,
+            )
+        return not got_vectors
+
+    def _fill() -> None:
+        nonlocal posted, noted_zim
+        if _halted():
+            return
+        if keep_running and ahead is not None:
+            ahead.flush(feed, EMBED_SLICE)
+        while posted < width and feed.pending() > _claimed():
+            if _halted():
                 break
-            texts = feed.next_inputs(min(EMBED_SLICE, width - sent))
+            awaiting = _awaiting_slices(pipe, feed)
+            if not embed_may_start(awaiting, len(flights), UNSTORED_CAP):
+                break
+            room = min(EMBED_SLICE, width - posted, feed.pending() - _claimed())
+            texts = feed.next_inputs(room)
             if not texts:
                 break
             token_mean = mean_tokens(texts)
@@ -2638,27 +3210,50 @@ def _embed_width(install, pool, work, session, feed, pipe, seen, stop, retire, s
                 note_zim_embed_call(getattr(work, "kind", ""), token_mean)
                 noted_zim = True
             slice_started = time.monotonic()
+            future = flight_pool.submit(embed, pool.urls[0], install.embed_model, texts)
+            flights.append((texts, future, token_mean, slice_started))
+            posted += len(texts)
+            _note_embed_phase(len(flights), _unstored_slices(pipe), UNSTORED_CAP, "")
+
+    try:
+        note_embed(True)
+        while sent < width and (feed.pending() > 0 or flights):
+            if _halted() == "stopped":
+                _drop_running_embed(pool)
+                raise RuntimeError("stopped")
+            _fill()
+            if _can_hand_off():
+                break
+            if not flights:
+                awaiting = _awaiting_slices(pipe, feed)
+                if feed.pending() > 0 and not embed_may_start(awaiting, 0, UNSTORED_CAP):
+                    _note_embed_phase(0, _unstored_slices(pipe), UNSTORED_CAP, "cap")
+                    if stop is not None and stop.is_set():
+                        raise RuntimeError("stopped")
+                    waiter = getattr(pipe, "wait_for_room", None)
+                    if callable(waiter):
+                        try:
+                            waiter()
+                        except TypeError:
+                            time.sleep(0.05)
+                    else:
+                        time.sleep(0.05)
+                    continue
+                break
+            texts, future, token_mean, slice_started = flights[0]
+            unstored = _unstored_slices(pipe)
+            waiting = "" if embed_may_start(_awaiting_slices(pipe, feed), len(flights), UNSTORED_CAP) else "cap"
+            _note_embed_phase(len(flights), unstored, UNSTORED_CAP, waiting)
             try:
-                vectors = _embed_texts(pool, install, texts, ahead)
+                vectors = _wait_embed_future(future, ahead, pool, _pause_for)
+            except WorkloadEmbedStalled as exc:
+                _abandon_stuck_embed(pool)
+                return _skip_timed_out(exc)
             except ChunkTimedOut as exc:
-                action, article_path = feed.drop_claimed(exc.index)
-                _publish_flight(session, work, feed)
-                name = Path(work.source).name
-                if action == "dropped":
-                    _note_bad_chunk(work, session)
-                    log.warning(
-                        "skipping one chunk of %s (%s). The embedder timed out on it. The rest of that article continues.",
-                        name,
-                        article_path,
-                    )
-                else:
-                    log.warning(
-                        "leaving one article of %s (%s) unread. The embedder timed out on it. The next article continues.",
-                        name,
-                        article_path,
-                    )
-                return not got_vectors
+                return _skip_timed_out(exc)
             except ChunkRejected as exc:
+                _discard_flights(flights[1:], ahead, pool)
+                flights.clear()
                 action, article_path = feed.split_rejected(exc.index)
                 _publish_flight(session, work, feed)
                 name = Path(work.source).name
@@ -2681,20 +3276,16 @@ def _embed_width(install, pool, work, session, feed, pipe, seen, stop, retire, s
                     )
                 return False
             except Exception as exc:
-                if str(exc) == "stopped" or (stop is not None and stop.is_set()):
-                    raise
-                elapsed = time.monotonic() - slice_started
-                _note_embed_call(
-                    session,
-                    width,
-                    len(texts),
-                    elapsed,
-                    False,
-                    kind,
-                    feed.call_article_size() or article_size,
-                    token_mean,
-                )
-                raise
+                _discard_flights(flights[1:], ahead, pool)
+                flights.clear()
+                _refuse(exc, texts, token_mean, slice_started)
+            if vectors is None:
+                # The oldest request is still running. Post the next slice, or
+                # let the following width post it, before this one returns.
+                if _can_hand_off():
+                    break
+                continue
+            flights.pop(0)
             sent += len(texts)
             token_sum += int(token_mean) * len(texts)
             got_vectors = True
@@ -2703,12 +3294,23 @@ def _embed_width(install, pool, work, session, feed, pipe, seen, stop, retire, s
             _publish_flight(session, work, feed)
             if ready:
                 pipe.submit(lambda batch=ready: _store_ready(install, work, seen, session, batch, stop))
+            _note_embed_phase(len(flights), _unstored_slices(pipe), UNSTORED_CAP, "")
     finally:
+        stopping = stop is not None and stop.is_set()
+        if owns_pool:
+            flight_pool.shutdown(wait=not stopping, cancel_futures=stopping)
         note_embed(False)
         # Stop is leaving this file. The articles read ahead of this call
         # stay unread until the file is opened again.
         if ahead is not None and _halt_reason(stop, retire, switch_check) is None:
             ahead.flush(feed)
+        # A carried request is still the phase the sampler should see.
+        if owns_pool or not flights:
+            try:
+                phase_path = Path("/dev/shm") / f"nomad-turbo-embed-phase-{os.getpid()}"
+                phase_path.unlink(missing_ok=True)
+            except OSError:
+                pass
     if (sent >= width or feed.pending() == 0) and sent >= max(4, width // 2):
         elapsed = time.monotonic() - started
         tokens = int(token_sum // sent) if sent else 0
@@ -2725,6 +3327,8 @@ def _consume_articles(install, pool, work, stop, session, seen, pull, retire=Non
     pipe = _UpsertPipe()
     embed_calls = ThreadPoolExecutor(max_workers=1, thread_name_prefix="turbo-embed-call")
     ahead = _Ahead(pull, install, work, seen, session, stop, retire, switch_check, embed_calls)
+    flights: list = []
+    flight_pool = ThreadPoolExecutor(max_workers=max(1, UNSTORED_CAP), thread_name_prefix="turbo-embed-flight")
     ended = False
     saw_done = False
     last_width = None
@@ -2737,23 +3341,32 @@ def _consume_articles(install, pool, work, stop, session, seen, pull, retire=Non
             if width != last_width:
                 log.debug("%s chunks per call", width)
                 last_width = width
-            while feed.pending() < width and not ended and _halt_reason(stop, retire, switch_check) is None:
-                item = pull(0.5)
-                if item is None:
-                    break
-                if item is _EXTRACT_DONE:
-                    ended = True
-                    saw_done = True
-                    break
-                if item is _EXTRACT_CLOSED:
-                    ended = True
-                    break
-                feed.add(_prepare_article(install, work, item, seen))
-                quiet_since = time.monotonic()
-                _publish_flight(session, work, feed)
+            # Once a slice is buffered, or a request is still accepted, take
+            # what is already queued and post it. Waiting out the rest of the
+            # width lets the running request finish first, and the card sits
+            # at 0% until the next post. A short pull still drains a queue
+            # that already has the next articles.
+            if not (flights and feed.pending() > 0):
+                while feed.pending() < width and not ended and _halt_reason(stop, retire, switch_check) is None:
+                    ready = bool(flights) or feed.pending() >= min(width, EMBED_SLICE)
+                    item = pull(0.001 if ready else 0.5)
+                    if item is None:
+                        break
+                    if item is _EXTRACT_DONE:
+                        ended = True
+                        saw_done = True
+                        break
+                    if item is _EXTRACT_CLOSED:
+                        ended = True
+                        break
+                    feed.add(_prepare_article(install, work, item, seen))
+                    quiet_since = time.monotonic()
+                    _publish_flight(session, work, feed)
             if _halt_reason(stop, retire, switch_check):
+                if flights and _halt_reason(stop, retire, switch_check) == "stopped":
+                    _drop_running_embed(pool)
                 break
-            if feed.pending() == 0:
+            if feed.pending() == 0 and not flights:
                 ready = feed.drain_ready()
                 if ready:
                     pipe.submit(lambda batch=ready: _store_ready(install, work, seen, session, batch, stop))
@@ -2772,7 +3385,23 @@ def _consume_articles(install, pool, work, stop, session, seen, pull, retire=Non
                 continue
             if not pool.urls:
                 require_embedder(pool)
-            if _embed_width(install, pool, work, session, feed, pipe, seen, stop, retire, switch_check, width, ahead):
+            if _embed_width(
+                install,
+                pool,
+                work,
+                session,
+                feed,
+                pipe,
+                seen,
+                stop,
+                retire,
+                switch_check,
+                width,
+                ahead,
+                flight_pool=flight_pool,
+                flights=flights,
+                keep_running=True,
+            ):
                 timeout_streak += 1
             else:
                 timeout_streak = 0
@@ -2786,6 +3415,24 @@ def _consume_articles(install, pool, work, stop, session, seen, pull, retire=Non
                     pipe.submit(lambda batch=ready: _store_ready(install, work, seen, session, batch, stop))
                 pipe.retire()
                 raise EmbedderUnresponsive(work.source)
+        if flights and _halt_reason(stop, retire, switch_check) is None:
+            _embed_width(
+                install,
+                pool,
+                work,
+                session,
+                feed,
+                pipe,
+                seen,
+                stop,
+                retire,
+                switch_check,
+                last_width or 1,
+                ahead,
+                flight_pool=flight_pool,
+                flights=flights,
+                keep_running=False,
+            )
     except Exception as exc:
         error = exc
     finally:
@@ -2798,7 +3445,9 @@ def _consume_articles(install, pool, work, stop, session, seen, pull, retire=Non
                 log.error("upsert failed after another error: %s", exc)
         # A request that did not notice Stop must not hold the file for the
         # rest of its answer limit. The normal path still waits for its thread.
-        if stop is not None and stop.is_set():
+        stopping = stop is not None and stop.is_set()
+        flight_pool.shutdown(wait=not stopping, cancel_futures=stopping)
+        if stopping:
             embed_calls.shutdown(wait=False, cancel_futures=True)
         else:
             embed_calls.shutdown(wait=True, cancel_futures=False)
@@ -3271,8 +3920,14 @@ def _index_text_bundle(
                     )
                 vectors.extend(part)
                 offset += len(chunk)
-        except ChunkRejected:
-            log.info("a small-file bundle did not fit. Indexing those files one at a time.")
+        except (ChunkRejected, WorkloadEmbedStalled) as exc:
+            if isinstance(exc, WorkloadEmbedStalled):
+                _abandon_stuck_embed(pool)
+                log.warning(
+                    "the embedder did not answer a small-file bundle. Indexing those files one at a time."
+                )
+            else:
+                log.info("a small-file bundle did not fit. Indexing those files one at a time.")
             for item, _text in included:
                 if item.done:
                     continue

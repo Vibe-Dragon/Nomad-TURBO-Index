@@ -151,6 +151,55 @@ class SpellingTest(unittest.TestCase):
         self.assertEqual(correct_scan("model12", {"model"}), "model12")
         self.assertEqual(correct_scan("form", {"from"}), "form")
 
+    def test_an_empty_layer_repairs_a_scan_and_a_text_layer_stays(self):
+        from nomad_turbo.passes import load_words
+
+        words = load_words()
+        self.assertEqual(merge_page("", "va-riety", words), "va-riety")
+        self.assertEqual(merge_page("", "ter-minal", words), "ter-minal")
+        self.assertEqual(merge_page("", "Par-tially", words), "Par-tially")
+        self.assertEqual(merge_page("", "Par-\ntially", words), "Par-\ntially")
+        self.assertEqual(correct_scan("picces", words), "picces")
+        self.assertEqual(correct_scan("flannellet", words), "flannellet")
+        self.assertEqual(merge_page("", "5 1b", words), "5 lb")
+        self.assertEqual(merge_page("", "5 1bs", words), "5 lbs")
+        self.assertEqual(merge_page("", "15 lb", words), "15 lb")
+        self.assertEqual(merge_page("", "5to 10 mm", words), "5 to 10 mm")
+        self.assertEqual(correct_scan("Catheer", {"catheter"}), "Catheer")
+        self.assertEqual(correct_scan("model12", {"model"}), "model12")
+        self.assertEqual(correct_scan("form", {"from"}), "form")
+        for sample in (
+            "va-riety",
+            "ter-minal",
+            "Par-tially",
+            "5 1b",
+            "5 1bs",
+            "15 lb",
+            "5to 10",
+            "picces",
+            "flannellet",
+        ):
+            self.assertEqual(merge_page(sample, sample, words), sample)
+        self.assertEqual(merge_page("Bring 5 lb.", "5 1b", words), "Bring 5 lb.")
+        self.assertEqual(merge_page("from 5 to 10 mm", "5to 10", words), "from 5 to 10 mm")
+
+    def test_a_prose_page_drops_a_noise_line_and_a_diagram_keeps_short_tokens(self):
+        from nomad_turbo.passes import drop_noise_lines, load_words
+
+        words = load_words()
+        page = "The bandage covers the wound.\ni is gh po Ww\nFig. 18.—Rapid ascending spiral bandage."
+        stored = merge_page("", page, words)
+        self.assertIn("The bandage covers the wound.", stored)
+        self.assertIn("Fig. 18.—Rapid ascending spiral bandage.", stored)
+        self.assertNotIn("gh", stored)
+        self.assertNotIn("Ww", stored)
+        diagram = "11\n57a\nP-01\nCZ 75"
+        self.assertEqual(drop_noise_lines(diagram, words), diagram)
+        self.assertEqual(merge_page("", diagram, words), diagram)
+        banned = {"renderPage", "recognize", "renderWithGm", "readPdf", "drawFitted"}
+        for fn in (drop_noise_lines, merge_page, correct_scan):
+            self.assertTrue(banned.isdisjoint(fn.__code__.co_names), fn.__name__)
+
 
 class DedupeTest(unittest.TestCase):
     def test_the_same_long_article_matches_and_a_short_one_does_not(self):
@@ -343,9 +392,13 @@ class ExtractLaunchTest(unittest.TestCase):
             self.assertNotIn("--after-path", argv)
             mounted = " ".join(argv)
             self.assertIn("/app/zim-extra.mjs", mounted)
+            self.assertIn("/app/zim-order.mjs", mounted)
             self.assertIn("/app/nomad-turbo-ocr.mjs", mounted)
             self.assertIn("/tessdata", mounted)
             self.assertIn("/turbo-state", mounted)
+            self.assertIn("/opt/nomad-gs", mounted)
+            self.assertIn("/app/words.txt", mounted)
+            self.assertIn("/host-gs/gs", mounted)
             self.assertNotIn("--ocr-ahead", argv)
             self.assertNotIn("--zim-documents", argv)
             self.assertNotIn("--ocr-every-pdf", argv)

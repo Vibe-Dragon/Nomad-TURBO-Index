@@ -10,6 +10,7 @@
 // parsed in slices so one book cannot force a giant DOM into memory. The
 // text is still stored in full and chunked later. Do not bring back a size cap.
 import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { pathToFileURL } from "node:url";
 import { setFlagsFromString } from "node:v8";
@@ -35,6 +36,7 @@ import {
   writeAhead,
   zipFiles,
 } from "./zim-extra.mjs";
+import { bitsFromBytes, isStored, resolvePrefix } from "./zim-order.mjs";
 
 const require = createRequire("/app/package.json");
 const libzim = require("@openzim/libzim");
@@ -458,6 +460,45 @@ function readDirent(entry) {
   return null;
 }
 
+function readDirentBits(file) {
+  if (!file) return bitsFromBytes(new Uint8Array());
+  try {
+    return bitsFromBytes(readFileSync(file));
+  } catch {
+    return bitsFromBytes(new Uint8Array());
+  }
+}
+
+function entryDirent(entry) {
+  try {
+    const n = Number(entry && entry.index);
+    if (Number.isInteger(n) && n >= 0) return n;
+  } catch {
+    // A native entry can refuse the index. It is not stored by number.
+  }
+  return readDirent(entry);
+}
+
+// Storage order. Stored dirents are skipped before entry.item is touched,
+// so a cluster that is already stored is not decompressed.
+async function* clusterEntryStream(archive, prefix, bits) {
+  if (!archive || typeof archive.iterEfficient !== "function") {
+    throw new Error("this libzim has no iterEfficient");
+  }
+  let visited = 0;
+  for (const entry of archive.iterEfficient()) {
+    visited += 1;
+    if (collectEntries(visited)) {
+      await eventTurn();
+      await eventTurn();
+    }
+    const dirent = entryDirent(entry);
+    if (dirent === null || isStored(dirent, prefix, bits)) continue;
+    stampDirent(entry, dirent);
+    yield entry;
+  }
+}
+
 async function* entries(archive, afterPath, afterDirent) {
   // findByPath in this libzim build returns only that entry, not the tail.
   // A saved dirent seeks with offset(). The path is checked, then the archive
@@ -529,12 +570,19 @@ async function* selectedArticles(archive, afterPath, skip, afterDirent) {
   }
 }
 
-async function prefetchArticles({ zimPath, afterPath, afterDirent, skip, budget, seq }) {
+async function prefetchArticles({
+  zimPath, afterPath, afterDirent, skip, budget, seq, clusterOrder, prefix, bitsPath,
+}) {
   const seqView = new Int32Array(seq);
   const archive = new Archive(zimPath);
   const state = { inflight: [], ahead: 0 };
   let articleSeq = 0;
-  for await (const entry of selectedArticles(archive, afterPath || "", skip, afterDirent)) {
+  const bits = clusterOrder ? readDirentBits(bitsPath) : null;
+  const source = clusterOrder
+    ? clusterEntryStream(archive, prefix, bits)
+    : selectedArticles(archive, afterPath || "", skip, afterDirent);
+  for await (const entry of source) {
+    if (clusterOrder && !isArticle(entry)) continue;
     if (Atomics.load(seqView, 1) === 1) return;
     articleSeq += 1;
     while (true) {
@@ -558,7 +606,7 @@ async function prefetchArticles({ zimPath, afterPath, afterDirent, skip, budget,
   }
 }
 
-function startLookahead(zimPath, afterPath, skip, afterDirent) {
+function startLookahead(zimPath, afterPath, skip, afterDirent, cluster = {}) {
   const budget = clusterCacheBudget();
   if (!(budget > 0)) return null;
   const shared = new SharedArrayBuffer(8);
@@ -575,6 +623,9 @@ function startLookahead(zimPath, afterPath, skip, afterDirent) {
     skip: Number(skip) || 0,
     budget,
     seq: shared,
+    clusterOrder: Boolean(cluster.clusterOrder),
+    prefix: cluster.prefix,
+    bitsPath: cluster.bitsPath || "",
   });
   console.error(`cluster lookahead ${budget} bytes`);
   return { worker, view };
@@ -1197,16 +1248,50 @@ async function main() {
 
   const workers = startWorkers();
   let lookahead = null;
-  try {
-    lookahead = startLookahead(zimPath, afterPath, skip, afterDirent);
-  } catch (error) {
-    console.error(`cluster lookahead stopped: ${error && error.message ? error.message : error}`);
-  }
   let cursor = 0;
   const flight = [];
   let emitted = 0;
   let articleSeq = 0;
   const wantedPass = arg("--pass", "html") || "html";
+  const clusterOrder = wantedPass === "html" && process.argv.includes("--cluster-order");
+  let clusterPrefix = null;
+  let clusterBits = null;
+  if (clusterOrder) {
+    const resolved = resolvePrefix(
+      {
+        path: afterPath,
+        dirent: afterDirent,
+        prefix: arg("--prefix-dirent"),
+        trusted: process.argv.includes("--prefix-trusted"),
+      },
+      (entryPath) => {
+        try {
+          const found = archive.getEntryByPath(entryPath);
+          return found ? { index: found.index } : null;
+        } catch {
+          return null;
+        }
+      },
+    );
+    if (!resolved.found) {
+      throw new Error(`resume path was not found: ${afterPath}`);
+    }
+    clusterPrefix = resolved.prefix;
+    clusterBits = readDirentBits(arg("--dirent-bits"));
+    await emit(JSON.stringify({ type: "prefix", dirent: clusterPrefix }) + "\n");
+    console.error(
+      `cluster order prefix ${clusterPrefix === null ? "none" : clusterPrefix}${resolved.corrected ? " corrected" : ""}`,
+    );
+  }
+  try {
+    lookahead = startLookahead(zimPath, afterPath, skip, afterDirent, {
+      clusterOrder,
+      prefix: clusterPrefix,
+      bitsPath: arg("--dirent-bits"),
+    });
+  } catch (error) {
+    console.error(`cluster lookahead stopped: ${error && error.message ? error.message : error}`);
+  }
   const zimDocuments = process.argv.includes("--zim-documents");
   const spillId = arg("--spill-id");
   const resumeLater = arg("--resume-path");
@@ -1400,7 +1485,12 @@ async function main() {
         }
       }
     }
-    for await (const entry of (wantedPass === "html" ? entries(archive, afterPath, afterDirent) : [])) {
+    const htmlSource = wantedPass !== "html"
+      ? []
+      : clusterOrder
+        ? clusterEntryStream(archive, clusterPrefix, clusterBits)
+        : entries(archive, afterPath, afterDirent);
+    for await (const entry of htmlSource) {
       if (entry && entry.cursorMark) {
         await emitArticle(emit, { type: "cursor", dirent: entry.dirent, path: entry.path });
         continue;

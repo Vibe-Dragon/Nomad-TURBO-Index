@@ -322,7 +322,8 @@ class StallRefreshTest(unittest.TestCase):
                 facts=facts_idle,
             )
             app.on_queue()
-            self.assertIsNotNone(app.queue_window)
+            self.assertTrue(app._queue_visible)
+            self.assertIs(app.queue_page.get_parent(), app.stack)
             if app.host_panel.widget.get_parent() is None:
                 app.host_pane.pack2(app.host_panel.widget, False, True)
             app.host_panel.widget.show_all()
@@ -1013,3 +1014,63 @@ class WorkloadExceptionTest(unittest.TestCase):
         self.assertIs(type(exc), RuntimeError)
         self.assertEqual(str(exc), "stopped")
         self.assertEqual(exc.args, ("stopped",))
+
+    def test_a_stuck_embed_child_is_replaced_and_one_chunk_is_skipped(self):
+        from unittest import mock
+
+        from nomad_turbo.chunking import DOCUMENT_PREFIX
+        from nomad_turbo.engine import FileWork, _embed_width
+        from nomad_turbo.packing import ArticleFeed, PreparedArticle, SectionDraft
+        import nomad_turbo.runtime as runtime
+
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+        port = listener.getsockname()[1]
+        feed = ArticleFeed()
+        feed.add(
+            PreparedArticle(
+                article={"index": 1, "path": "A"},
+                sections=[SectionDraft(meta={}, payloads=["alpha", "beta"])],
+                inputs=[DOCUMENT_PREFIX + "alpha", DOCUMENT_PREFIX + "beta"],
+                section_for_input=[0, 0],
+            )
+        )
+        dropped = []
+        install = mock.Mock()
+        install.document_prefix = DOCUMENT_PREFIX
+        install.embed_model = "nomic"
+        pool = mock.Mock()
+        pool.urls = [f"http://127.0.0.1:{port}"]
+        pool.stop_all = lambda: dropped.append(1)
+        work = FileWork(host=Path("a.zim"), kind="zim", source="/app/storage/zim/a.zim")
+        old_pid = self.host.proc.pid
+        started = time.monotonic()
+        with mock.patch.object(runtime, "EMBED_PARENT_WAIT", 0.8), mock.patch(
+            "nomad_turbo.ocr_budget.note_embed"
+        ), mock.patch("nomad_turbo.ocr_budget.note_zim_embed_call"):
+            stalled = _embed_width(
+                install,
+                pool,
+                work,
+                None,
+                feed,
+                mock.Mock(),
+                set(),
+                threading.Event(),
+                None,
+                None,
+                4,
+            )
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertTrue(stalled)
+        self.assertEqual(dropped, [1])
+        self.assertEqual(feed.pending(), 1)
+        self.assertEqual(work.bad, 1)
+        self.assertFalse(self.host.proc.is_alive())
+        fresh = Workload.current()
+        self.assertIsNotNone(fresh)
+        self.assertIsNot(fresh, self.host)
+        self.assertTrue(fresh.proc.is_alive())
+        self.assertNotEqual(fresh.proc.pid, old_pid)

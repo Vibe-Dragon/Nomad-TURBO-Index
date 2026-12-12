@@ -26,14 +26,18 @@ from nomad_turbo.session import Session
 from nomad_turbo.zimdocs import (
     INTERNAL_KEY,
     INTERNAL_NAME,
+    ZimDocGroup,
     catalog_entries,
     doc_zim_key,
     document_file_row,
     document_percent,
+    document_tally,
     load_document_groups,
     parent_source,
     pick_document,
+    same_document,
     source_has_pending_documents,
+    virtual_from_embedding,
     virtual_source,
     write_running_document,
 )
@@ -97,6 +101,38 @@ class DocumentListTests(unittest.TestCase):
         self.assertEqual(document_percent(True, 4, 0, 0), 0)
         self.assertEqual(document_percent(True, 4, 1, 1), 50)
         self.assertEqual(document_percent(True, 0, 0, 0), None)
+
+    def test_closed_documents_count_and_an_open_list_stays_out(self):
+        wiki = "/app/storage/zim/wiki.zim"
+        law = "/app/storage/zim/law.zim"
+        fresh = "/app/storage/zim/fresh.zim"
+        groups = (
+            ZimDocGroup(wiki, "wiki.zim", True, 10, 3, 1, "", ()),
+            ZimDocGroup(law, "law.zim", True, 4, 8, 3, "", ()),
+            ZimDocGroup(fresh, "fresh.zim", False, 9, 2, 0, "", ()),
+            ZimDocGroup("/app/storage/zim/empty.zim", "empty.zim", True, 0, 0, 0, "", ()),
+        )
+        tally = document_tally(groups)
+        self.assertEqual((tally.done, tally.total, tally.waiting), (8, 14, 6))
+        waiting = document_tally((ZimDocGroup(wiki, "wiki.zim", True, 10, 3, 1, "", ()),))
+        self.assertEqual((waiting.done, waiting.total, waiting.waiting), (4, 10, 6))
+        self.assertEqual(document_tally(()), document_tally(None))
+        self.assertEqual(document_tally(None).total, 0)
+
+    def test_the_embed_face_and_the_file_list_name_the_same_document(self):
+        wiki = "/app/storage/zim/wiki.zim"
+        inner = "shelf/scan.pdf"
+        listed = virtual_source(wiki, inner)
+        face = wiki + "\n" + inner
+        self.assertEqual(virtual_from_embedding(face), listed)
+        self.assertEqual(virtual_from_embedding(listed), listed)
+        self.assertTrue(same_document(listed, face))
+        self.assertTrue(same_document(face, listed))
+        self.assertFalse(same_document(listed, wiki + "\nshelf/other.pdf"))
+        self.assertFalse(same_document("now.pdf", listed))
+        self.assertEqual(virtual_from_embedding("now.pdf"), "")
+        self.assertEqual(virtual_from_embedding("zimdoc\n" + wiki), "")
+        self.assertFalse(same_document(None, None))
 
     def test_priority_and_index_now_pick_a_closed_document(self):
         with tempfile.TemporaryDirectory() as tmp:

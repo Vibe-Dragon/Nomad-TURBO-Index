@@ -19,7 +19,7 @@ from nomad_turbo.host import (
     shown_history,
     vram_caption,
 )
-from nomad_turbo.tips import TIPS
+from nomad_turbo.tips import SURFACE_TIPS, TIPS
 
 _CPU = (0.35, 0.68, 0.95)
 _RAM = (0.35, 0.80, 0.72)
@@ -80,6 +80,10 @@ class HostPanel:
         # Wide enough to read a disk line. The bar beside the pages sets the rest.
         root.set_size_request(220, -1)
         self.widget = root
+        self.explain_box = gtk.Box(orientation=gtk.Orientation.VERTICAL, spacing=4)
+        self.explain_box.set_no_show_all(True)
+        self.explain_box.set_visible(False)
+        root.pack_start(self.explain_box, False, False, 0)
         self.cpu_label = self._caption(gtk, "CPU")
         self.ram_label = self._caption(gtk, "RAM")
         self.gpu_label = self._caption(gtk, "GPU")
@@ -106,6 +110,27 @@ class HostPanel:
         self.ram_area.connect("draw", self._draw_ram)
         self.gpu_area.connect("draw", self._draw_gpu)
         self.vram_area.connect("draw", self._draw_vram)
+
+    def set_explanations(self, shown: bool) -> None:
+        """Show the host-graph tips on this pane, or hide that text."""
+        box = self.explain_box
+        for child in list(box.get_children()):
+            box.remove(child)
+            child.destroy()
+        if not shown:
+            box.hide()
+            box.set_no_show_all(True)
+            return
+        for key in SURFACE_TIPS["host"]:
+            label = self.gtk.Label(label=TIPS[key])
+            label.set_name("turbo-explanation")
+            label.set_xalign(0)
+            label.set_line_wrap(True)
+            label.set_max_width_chars(28)
+            label.set_selectable(True)
+            box.pack_start(label, False, False, 0)
+        box.set_no_show_all(False)
+        box.show_all()
 
     def start(self) -> None:
         """Read the host while the pane is on screen."""

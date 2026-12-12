@@ -1,0 +1,9 @@
+#!/bin/sh
+# GraphicsMagick runs `gs` from PATH. This file is that command.
+# A newer Ghostscript is mounted at /host-gs with the loader it was built
+# for. Without that mount, the image binary runs. The 120 second kill and
+# the Poppler fallback stay in the reader either way.
+if [ -x /host-gs/ld-linux ] && [ -x /host-gs/gs ]; then
+  exec /host-gs/ld-linux --library-path /host-gs/lib /host-gs/gs "$@"
+fi
+exec /usr/bin/gs "$@"

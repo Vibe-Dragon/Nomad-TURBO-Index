@@ -9,7 +9,7 @@ Turbo does not copy NOMAD's patch into the admin container. The handling below i
 - Pull request: https://github.com/Crosstalk-Solutions/project-nomad/pull/1570
 - Issue: https://github.com/Crosstalk-Solutions/project-nomad/issues/1569
 - Also the retrieval half of https://github.com/Crosstalk-Solutions/project-nomad/issues/1546
-- Author: rcronk. Opened 2026-11-07. Commit `7b03b23`. Open against `dev`. Not merged. Not in Project NOMAD 1.35.2.
+- Author: rcronk. Opened 2026-11-07. Commit `7b03b23`. Open against `dev`. Not merged. Not in Project NOMAD 1.35.3.
 - Status: **covered**.
 
 Stock `embedAndStoreText` embedded `search_document: ` plus the bare section text. The title and heading were already stored on the point. The embedder never read them, so an ingredient list or a dosage table sat far from a question that names the subject.
@@ -24,12 +24,12 @@ A page with a single real section used to be stored as one block with a blank he
 
 - Pull request: https://github.com/Crosstalk-Solutions/project-nomad/pull/1567
 - Issue: https://github.com/Crosstalk-Solutions/project-nomad/issues/1566
-- Author: rcronk. Opened 2026-11-07. Commit `fb4ee27`. Open against `dev`. Not merged. Not in Project NOMAD 1.35.2. The image still calls pdf2pic with no page size.
+- Author: rcronk. Opened 2026-11-07. Commit `fb4ee27`. Open against `dev`. Not merged. Not in Project NOMAD 1.35.3. The image still calls pdf2pic with no page size.
 - Status: **covered**. The page-box draw was already in Turbo. The dpi follow-up below has shipped.
 
 Stock `convertPDFtoImages` calls pdf2pic without a size. pdf2pic then resizes every page to 768×512 and ignores aspect ratio (`gm` resize with `!`), so a 200 dpi portrait page is squashed into a landscape thumbnail before preprocess and Tesseract. The pull request passes `preserveAspectRatio: true` and a 1700 px minimum on both width and height. 1700 px is a letter page (8.5 in) at 200 dpi. The pull request's own check: Emergency-Childbirth mean confidence 57.6 to 83.4 and dictionary words 74.7% to 97.9%; Bandaging-and-Splinting 72.9 to 81.6 and 90.2% to 97.2%. Related pull request #1460 renames the method to `convertPDFPagesToImages` and needs the same options.
 
-Turbo does not use pdf2pic for the draw. `worker/ocr.mjs` reads the page box from pdf-parse and draws that page once with GraphicsMagick at 200 dpi. `rasterPixels` turns the box into pixels at 200 dpi, and a long side past 4000 px is scaled down in that same draw, both axes by the same factor. A letter page is 1700×2200. A page with no box is drawn at 200 dpi and only scaled down afterwards, still once. Aspect ratio comes from the page box, so the 768×512 squash does not apply.
+Turbo does not use pdf2pic for the draw. `worker/ocr.mjs` reads the page box from pdf-parse and draws that page once. `rasterPixels` turns the box into pixels at the quality dpi. A page that fits the cap is drawn by GraphicsMagick at that dpi. A page that does not fit is drawn by Poppler at the long side from `drawDpi`, on both axes by the same factor. Ghostscript's resize does not change the resolution it already used, and a large vector sheet makes Ghostscript fill a temporary file even at the capped dpi. A letter page at Low is 1700×2200. A page with no box is drawn at the quality dpi and only scaled down afterwards, still once. Aspect ratio comes from the page box, so the 768×512 squash does not apply.
 
 What we did not copy: the pdf2pic flags, the 1700 px floor on both axes, and the method rename. A non-letter page stays its own shape.
 
@@ -39,7 +39,7 @@ Follow-up, shipped with the OCR quality control. 200 dpi is enough for body text
 
 - Pull request: https://github.com/Crosstalk-Solutions/project-nomad/pull/1536
 - Issue: https://github.com/Crosstalk-Solutions/project-nomad/issues/1445
-- Author: YordiLorenzo. Open draft, opened 2026-11-03. The ZIM PDF commit is `db6e6ab`. It also carries #1460 (per-page OCR, `ef54af2`) and #1464 (bundled English traineddata, `8fb0d69`). Not merged. Not in Project NOMAD 1.35.2.
+- Author: YordiLorenzo. Open draft, opened 2026-11-03. The ZIM PDF commit is `db6e6ab`. It also carries #1460 (per-page OCR, `ef54af2`) and #1464 (bundled English traineddata, `8fb0d69`). Not merged. Not in Project NOMAD 1.35.3.
 - Pull request: open draft. Turbo status: **shipped**, and off until **ZIM documents** on the Settings page is turned on. Off, the walk indexes the ZIM's pages. PDFs, Word documents, and EPUBs inside it stay unread. Uploaded PDFs and pictures are still read. On, the page walk records those paths and does not copy them out. They are read after every ZIM's pages and every upload are stored, one document at a time, by `--pass document --only`. The page walk passes `--defer-documents`. The file list shows them under Internal Zim Documents. A ZIM whose pages are stored is indexed, so stock NOMAD does not walk those pages again. OCR quality, the spelling rules, and the duplicate checks below are what the code does. Pictures inside a ZIM are left out. An uploaded picture is kept. OCR text is not written back into the file or the ZIM. A ZIM already marked indexed stays as it is until it is walked again.
 
 Stock ZIM extraction reads HTML only, so a PDF-shelf ZIM (zimgit, Medicine Essentials, FAS Military Medicine) stored one or two chunks. The pull request reads each `application/pdf` entry with the same reader as an uploaded PDF: per-page text, OCR only on a page whose text layer is empty, then joins pages into passages of about 3000 characters labelled `page 4` or `pages 5-7`. A PDF that cannot be read is skipped with a warning. The rest of the ZIM continues. The pull request's own check: `fas-military-medicine_en_2025-06.zim` went from 1 chunk to 5,615 (26 articles, 1,134 pages OCR'd, about 53 minutes, almost all of it extraction on one core). `zimgit-medicine_en_2024-08.zim` went from 2 chunks to 3,034 in 75 seconds. libzim counts that second file as 1 article, so the progress bar sat near the start until the end. `section_title` is the page range. `article_title` is the entry path. Duplicate copies of one PDF inside a ZIM are left as duplicates (that is #1441). A tesseract.js recognize failure can still escape and take the queue down. That is not fixed in the pull request.
@@ -133,12 +133,12 @@ The open window loads Python at startup. The new mount flags load the next time 
 
 These two are dependencies of #1536. They are recorded here so a later pass does not port them again.
 
-- #1460 (https://github.com/Crosstalk-Solutions/project-nomad/pull/1460), open. Not merged. Not in Project NOMAD 1.35.2. The pull request stops treating a PDF as one string. pdf-parse joins pages with a `-- N of M --` separator, and a short-document OCR gate then sees those separators and skips real scans. Stock 1.35.2 still extracts the whole PDF as one string, and it rasterizes pages only when that string is under 100 characters. Turbo already reads every page's text layer on its own and does not use that whole-document gate.
-- #1464 (https://github.com/Crosstalk-Solutions/project-nomad/pull/1464), open. Not merged. Not in Project NOMAD 1.35.2. The pull request ships `eng.traineddata` with the app, sets `langPath`, and stops the runtime download from the jsDelivr CDN. Turbo already vendors `worker/tessdata/eng.traineddata.gz` and refuses a run-time download.
+- #1460 (https://github.com/Crosstalk-Solutions/project-nomad/pull/1460), open. Not merged. Not in Project NOMAD 1.35.3. The pull request stops treating a PDF as one string. pdf-parse joins pages with a `-- N of M --` separator, and a short-document OCR gate then sees those separators and skips real scans. Stock 1.35.3 still extracts the whole PDF as one string, and it rasterizes pages only when that string is under 100 characters. Turbo already reads every page's text layer on its own and does not use that whole-document gate.
+- #1464 (https://github.com/Crosstalk-Solutions/project-nomad/pull/1464), open. Not merged. Not in Project NOMAD 1.35.3. The pull request ships `eng.traineddata` with the app, sets `langPath`, and stops the runtime download from the jsDelivr CDN. Turbo already vendors `worker/tessdata/eng.traineddata.gz` and refuses a run-time download.
 
 ## Indexing pull requests already covered
 
-Checked against the open and merged Project NOMAD pull requests on 2026-11-25, and against the v1.35.2 image running here. These are the indexing changes Turbo already does. A pull request about the stock queue, the Stored Files screen, or chat wording is not listed here.
+Checked against the open and merged Project NOMAD pull requests on 2026-11-25, and against the v1.35.3 image running here. These are the indexing changes Turbo already does. A pull request about the stock queue, the Stored Files screen, or chat wording is not listed here.
 
 - #1044 (https://github.com/Crosstalk-Solutions/project-nomad/pull/1044), merged in NOMAD 1.34.0. Drop `See also`, `References`, `External links`, and the other non-content headings, and keep table cells separated. Status: **covered**. `worker/extract.mjs` skips those headings and joins a table row with ` | `. Navigation, scripts, and the other chrome classes are left out as well.
 - #1386 (https://github.com/Crosstalk-Solutions/project-nomad/pull/1386), merged in NOMAD 1.35.2. Stop walking a ZIM from the first entry on every batch. Status: **covered**. One walk stays open. The checkpoint remembers the entry path and, once known, its dirent in `iterByPath()` order. A restart with a dirent seeks with `offset(dirent, size)` and checks the path. A checkpoint that only has a path walks forward once, and that walk records the dirent. `findByPath` still returns one entry. Turbo does not reopen the archive on every batch.

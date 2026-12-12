@@ -30,18 +30,17 @@ from nomad_turbo.chat_models import (
     chat_payload,
     clean_label,
     clean_token,
-    cleanup_command,
     context_advice,
     context_sentence,
+    blob_dest,
     create_payload,
+    digest_file,
     delete_block_reason,
     delete_model,
     discover_ollama_base,
     file_preview,
     forked_reason,
     format_bytes,
-    gguf_modelfile,
-    incoming_paths,
     in_use_sentence,
     kv_bytes_for,
     largest_nvidia_mib,
@@ -64,7 +63,6 @@ from nomad_turbo.chat_models import (
     sampling_from_entries,
     settings_changed,
     space_error,
-    stage_commands,
     sum_manifest_bytes,
     write_catalog,
 )
@@ -98,6 +96,7 @@ class ModelPage:
         self._last = ""
         self._cap = ""
         self._vram = None
+        self._index_wait = None
         self.widget = self._build()
 
     def _build(self):
@@ -120,8 +119,6 @@ class ModelPage:
 
         self.status = self._wrapped("Models are read when this page is opened.", TIPS["models_page"])
         inner.pack_start(self.status, False, False, 0)
-        self.index_note = self._note(TIPS["models_install"])
-        inner.pack_start(self.index_note, False, False, 0)
         embed = getattr(self.install, "embed_model", "nomic-embed-text:v1.5")
         self.embed_label = self._wrapped(f"Indexing uses {embed}. It is not in this list.", TIPS["models_embed"])
         inner.pack_start(self.embed_label, False, False, 0)
@@ -285,6 +282,8 @@ class ModelPage:
         install.pack_start(self.fork_check, False, False, 0)
         install.pack_start(self.fork_note, False, False, 0)
 
+        self.index_note = self._note(TIPS["models_install"])
+        install.pack_start(self.index_note, False, False, 0)
         self.install_button = gtk.Button(label="Install")
         self.install_button.set_tooltip_text(TIPS["models_install"])
         self.install_button.connect("clicked", self.on_install)
@@ -681,6 +680,8 @@ class ModelPage:
             "mmproj": self.mmproj_entry.get_text(),
             "name": self.install_name.get_text(),
             "confirm": bool(self.fork_check.get_active()),
+            "renderer": self.renderer_entry.get_text(),
+            "parser": self.parser_entry.get_text(),
         }
         catalog = json.loads(json.dumps(self._catalog))
         models_dir = getattr(self.install, "models_dir", "")
@@ -933,6 +934,8 @@ class ModelPage:
             confirm=form["confirm"],
             installed=installed,
         )
+        plan["renderer"] = form.get("renderer") or ""
+        plan["parser"] = form.get("parser") or ""
         if plan["kind"] == "pull":
             self._report(self._library_preview(plan["name"]), None)
             for event in post_stream(base, "/api/pull", {"model": plan["name"], "stream": True}, timeout=None):
@@ -996,27 +999,35 @@ class ModelPage:
         if short:
             raise ValueError(short)
         self._report(file_preview(gguf), None)
-        host, container = incoming_paths(models_dir, plan["name"])
-        pairs = [(str(gguf), str(host / "model.gguf"))]
-        model_from = container + "/model.gguf"
-        proj_from = ""
+        files = {gguf.name: "sha256:" + self._ensure_blob(models_dir, gguf)}
         if mmproj is not None:
-            pairs.append((str(mmproj), str(host / "mmproj.gguf")))
-            proj_from = container + "/mmproj.gguf"
-        self._run_commands(stage_commands(pairs))
-        try:
-            modelfile = gguf_modelfile(model_from, proj_from)
-            for event in post_stream(base, "/api/create", create_payload(plan["name"], modelfile), timeout=None):
-                status, fraction = progress_from_status(event)
-                self._report(status or "Creating the model…", fraction)
-        except Exception as exc:
-            raise RuntimeError(f"{exc} The copied files are still in {host}.") from exc
-        try:
-            self._run_commands([cleanup_command(str(host))])
-            subprocess.run(["sudo", "-n", "rmdir", str(host.parent)], check=False)
-        except Exception:
-            log.exception("incoming cleanup for %s", host)
+            files["mmproj.gguf"] = "sha256:" + self._ensure_blob(models_dir, mmproj)
+        payload = create_payload(
+            plan["name"],
+            files=files,
+            renderer=plan.get("renderer") or "",
+            parser=plan.get("parser") or "",
+        )
+        for event in post_stream(base, "/api/create", payload, timeout=None):
+            status, fraction = progress_from_status(event)
+            self._report(status or "Creating the model…", fraction)
         return plan["name"]
+
+    def _ensure_blob(self, models_dir: str, src: Path) -> str:
+        """Put the file in Ollama's blob store. A file already there is reused."""
+        digest = digest_file(src)
+        dest = blob_dest(models_dir, digest)
+        if dest.is_file() and dest.stat().st_size == src.stat().st_size:
+            return digest
+        self._run_commands([["sudo", "-n", "mkdir", "-p", "--", str(dest.parent)]])
+        link = subprocess.run(
+            ["sudo", "-n", "ln", "-f", "--", str(src), str(dest)],
+            text=True,
+            capture_output=True,
+        )
+        if link.returncode != 0:
+            self._run_commands([["sudo", "-n", "cp", "--", str(src), str(dest)]])
+        return digest
 
     def _run_commands(self, commands: list[list[str]]) -> None:
         for command in commands:
@@ -1257,9 +1268,15 @@ class ModelPage:
         for entry in (self.temp_entry, self.top_p_entry, self.top_k_entry, self.min_p_entry, self.renderer_entry, self.parser_entry):
             entry.set_sensitive(not locked)
 
-    def _paint_index_note(self) -> None:
-        waiting = action_block("install", self.session.view().get("phase"))
-        self._set_note(self.index_note, waiting or "")
+    def _paint_index_note(self, phase=None) -> None:
+        # A tick already has the published phase. Reading the session waits on
+        # its lock, and that lock is held while indexing is in progress.
+        if phase is None:
+            phase = self.session.view().get("phase")
+        waiting = action_block("install", phase) or ""
+        if waiting != self._index_wait:
+            self._index_wait = waiting
+            self._set_note(self.index_note, waiting)
         if self._busy:
             return
         self.test_button.set_sensitive(not waiting)
@@ -1267,11 +1284,13 @@ class ModelPage:
         self.refresh_button.set_sensitive(True)
         self.gguf_browse.set_sensitive(True)
         self.mmproj_browse.set_sensitive(True)
-        self.install_button.set_sensitive(self._install_allowed())
+        self.install_button.set_sensitive(self._install_allowed(phase))
         self.save_button.set_sensitive(True)
 
-    def _install_allowed(self) -> bool:
-        if self._busy or action_block("install", self.session.view().get("phase")):
+    def _install_allowed(self, phase=None) -> bool:
+        if phase is None:
+            phase = self.session.view().get("phase")
+        if self._busy or action_block("install", phase):
             return False
         reason = forked_reason(
             self.tag_entry.get_text(),

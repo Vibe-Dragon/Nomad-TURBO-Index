@@ -1,4 +1,4 @@
-"""Embed queue and OCR queue for the Queue window.
+"""Embed queue and OCR queue for the Queue page.
 
 The indexing loop asks `pick_next` for the next file. This module only
 decides which rows that window shows, and how a drag on one side rewrites

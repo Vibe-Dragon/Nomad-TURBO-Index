@@ -23,9 +23,16 @@ def offsets_are_safe(active_count: int) -> bool:
 # After a download disappears, NOMAD may still be deleting that file's points.
 DOWNLOAD_SETTLE_SECONDS = 120
 
-# /proc/pressure/io percentages. Full means every task was stalled on disk.
+# /proc/pressure/io percentages. Kept for readers of the old global signal.
+# A knowledge-base write does not use them: they mix library reads with writes.
 IO_FULL_BUSY = 40.0
 IO_SOME_BUSY = 70.0
+
+# Percent of a sample the write device spent in IO. The writer's own saves
+# stay well under this. The first sample has no delta and is not a stall.
+WRITE_DEVICE_STALL = 90.0
+# A shorter gap is not a utilization. It is not a stall either.
+UTIL_SAMPLE_SECONDS = 0.5
 
 
 def remembered_policy(value: str | None) -> str:
@@ -125,6 +132,47 @@ def parse_io_pressure(text: str) -> tuple[float, float]:
     return some, full
 
 
+def device_util(
+    previous_ms: int | None,
+    current_ms: int | None,
+    elapsed_s: float | None,
+) -> float | None:
+    """Percent of the sample one device spent doing IO.
+
+    The first sample, and a gap shorter than UTIL_SAMPLE_SECONDS, have no rate.
+    """
+    if previous_ms is None or current_ms is None:
+        return None
+    try:
+        elapsed = float(elapsed_s)
+        delta = int(current_ms) - int(previous_ms)
+    except (TypeError, ValueError):
+        return None
+    if elapsed < UTIL_SAMPLE_SECONDS:
+        return None
+    if delta < 0:
+        delta = 0
+    util = delta / (elapsed * 1000.0) * 100.0
+    if util < 0:
+        return 0.0
+    if util > 100.0:
+        return 100.0
+    return util
+
+
+def device_is_stalled(util: float | None, *, stall: float = WRITE_DEVICE_STALL) -> bool:
+    """True when this device's own utilization is at the stall line.
+
+    A missing sample is not a stall. Library-read busyness is not this number.
+    """
+    if util is None:
+        return False
+    try:
+        return float(util) >= float(stall)
+    except (TypeError, ValueError):
+        return False
+
+
 def write_hold(
     *,
     downloads_pending: bool,
@@ -132,20 +180,31 @@ def write_hold(
     io_some_avg10: float,
     io_full_avg10: float,
     settle_seconds: float = DOWNLOAD_SETTLE_SECONDS,
+    write_device_util: float | None = None,
+    library_read_busy: bool = False,
 ) -> str:
     """Why a knowledge-base write should wait. Empty means write now.
 
     download: a file is still arriving. settle: one just finished and NOMAD
-    may still be updating Qdrant. disk: the disks are stalled, so the next
-    write waits once and then goes ahead.
+    may still be updating Qdrant. disk: the device that holds the collection
+    and the chunk-hash ledger is stalled, so the next write waits once and
+    then goes ahead. Busy reads on the library RAID do not wait.
+    io_some_avg10 and io_full_avg10 are the old global pressure numbers.
+    They are accepted and ignored.
     """
+    del io_some_avg10, io_full_avg10, library_read_busy
     if downloads_pending:
         return "download"
     if seconds_since_download is not None and seconds_since_download < settle_seconds:
         return "settle"
-    if io_full_avg10 >= IO_FULL_BUSY or io_some_avg10 >= IO_SOME_BUSY:
+    if device_is_stalled(write_device_util):
         return "disk"
     return ""
+
+
+def knowledge_write_hold(segment_reason: str, library_reason: str) -> str:
+    """A segment or free-space hold wins. Then a download or a write-device stall."""
+    return (segment_reason or "") or (library_reason or "")
 
 
 def drop_should_wait(reason: str, waited_s: float, *, limit_s: float = 600) -> bool:

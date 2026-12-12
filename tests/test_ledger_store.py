@@ -1,7 +1,8 @@
 """One stored slice commits its chunk hashes once, after the upsert.
 
-The embed of the next slice overlaps that store. A further embed waits.
-A crash before the commit leaves the hashes unseen.
+The next embed is accepted while that request is still running, up to a
+fixed cap of slices that have vectors and have not been upserted. One
+upsert runs at a time. A crash before the commit leaves the hashes unseen.
 """
 
 import os
@@ -362,8 +363,8 @@ class LedgerStoreTest(unittest.TestCase):
         self.assertEqual(seen_on_second["checkpoints"], [2])
         self.assertEqual(checkpoints, [2, 3])
 
-    def test_the_file_row_advances_before_the_store_returns_and_one_embed_overlaps_it(self):
-        from nomad_turbo.engine import EMBED_SLICE, FileWork, _UpsertPipe, _embed_width
+    def test_the_file_row_advances_before_the_store_returns_and_embeds_continue(self):
+        from nomad_turbo.engine import EMBED_SLICE, UNSTORED_CAP, FileWork, _UpsertPipe, _embed_width
         from nomad_turbo.packing import ArticleFeed
 
         source = self._source("live-row")
@@ -373,31 +374,35 @@ class LedgerStoreTest(unittest.TestCase):
             feed.add(_article(source, index + 1, [f"chunk {index}"]))
         release = threading.Event()
         entered = threading.Event()
-        second_published = threading.Event()
+        row_ready = threading.Event()
         calls: list[int] = []
         published: list[tuple] = []
         upserts: list[int] = []
+        flight = {"open": 0, "max": 0}
+        lock = threading.Lock()
 
         def fake_embed(_url, _model, texts):
             calls.append(len(texts))
-            if len(calls) == 2:
-                self.assertTrue(entered.wait(30))
-                self.assertFalse(release.is_set())
-            if len(calls) > 2:
-                self.assertTrue(release.is_set())
             return [[0.1] for _text in texts]
 
         def fake_upsert(_install, points):
             upserts.append(len(points))
-            if len(upserts) == 1:
-                entered.set()
-                self.assertTrue(release.wait(30))
+            with lock:
+                flight["open"] += 1
+                flight["max"] = max(flight["max"], flight["open"])
+            try:
+                if len(upserts) == 1:
+                    entered.set()
+                    self.assertTrue(release.wait(30))
+            finally:
+                with lock:
+                    flight["open"] -= 1
 
         class Book:
             def note_live(self, source, chunks, articles, now=None):
                 published.append((chunks, articles, release.is_set()))
-                if chunks >= EMBED_SLICE * 2 and articles >= EMBED_SLICE * 2:
-                    second_published.set()
+                if chunks >= width and articles >= width:
+                    row_ready.set()
 
             def update(self, *args, **kwargs):
                 return None
@@ -445,17 +450,21 @@ class LedgerStoreTest(unittest.TestCase):
                 error.append(exc)
                 release.set()
 
+        self.assertGreaterEqual(UNSTORED_CAP, 3)
         worker = threading.Thread(target=run)
         worker.start()
         try:
-            self.assertTrue(second_published.wait(30))
+            self.assertTrue(row_ready.wait(30))
+            self.assertTrue(entered.wait(30))
             self.assertFalse(release.is_set())
-            self.assertEqual(calls, [EMBED_SLICE, EMBED_SLICE])
-            self.assertEqual(upserts, [EMBED_SLICE])
+            self.assertCountEqual(calls, [EMBED_SLICE, EMBED_SLICE, 1])
+            self.assertEqual(flight["max"], 1)
             self.assertEqual(published[0], (EMBED_SLICE, EMBED_SLICE, False))
-            self.assertEqual(published[1], (EMBED_SLICE * 2, EMBED_SLICE * 2, False))
-            self.assertEqual(work.live_chunks, EMBED_SLICE * 2)
-            self.assertEqual(work.live_articles, EMBED_SLICE * 2)
+            self.assertEqual(published[-1][0], width)
+            self.assertFalse(published[-1][2])
+            self.assertEqual(work.live_chunks, width)
+            self.assertEqual(work.live_articles, width)
+            self.assertLess(work.chunks, width)
             release.set()
             worker.join(60)
         finally:
@@ -463,10 +472,318 @@ class LedgerStoreTest(unittest.TestCase):
             worker.join(60)
         self.assertFalse(worker.is_alive())
         self.assertEqual(error, [])
-        self.assertEqual(calls, [EMBED_SLICE, EMBED_SLICE, 1])
         self.assertEqual(upserts, [EMBED_SLICE, EMBED_SLICE, 1])
+        self.assertEqual(flight["max"], 1)
         self.assertEqual(work.chunks, width)
         self.assertEqual(work.articles, width)
+
+    def test_the_next_embed_is_accepted_before_the_previous_one_finishes(self):
+        from nomad_turbo.engine import EMBED_SLICE, FileWork, _UpsertPipe, _embed_width
+        from nomad_turbo.packing import ArticleFeed
+
+        source = self._source("overlap-accept")
+        slices = 3
+        width = EMBED_SLICE * (slices - 1) + 1
+        feed = ArticleFeed()
+        for index in range(width):
+            feed.add(_article(source, index + 1, [f"chunk {index}"]))
+        have_two = threading.Event()
+        accept_at: dict[int, float] = {}
+        complete_at: dict[int, float] = {}
+        lock = threading.Lock()
+        expected = 3
+
+        def fake_embed(_url, _model, texts):
+            with lock:
+                place = len(accept_at)
+                accept_at[place] = time.monotonic()
+            if place + 1 < expected:
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    with lock:
+                        if place + 1 in accept_at:
+                            break
+                    time.sleep(0.005)
+                else:
+                    self.fail(f"slice {place + 1} was not accepted while slice {place} was still running")
+            else:
+                have_two.set()
+            with lock:
+                complete_at[place] = time.monotonic()
+            return [[0.1] for _text in texts]
+
+        self._use_upsert(lambda _install, _points: None)
+        work = FileWork(host=Path("overlap.zim"), kind="zim", source=source)
+        pipe = _UpsertPipe()
+        error = []
+
+        def run():
+            try:
+                with unittest.mock.patch("nomad_turbo.engine.embed", fake_embed), unittest.mock.patch(
+                    "nomad_turbo.engine._wait_to_write", return_value=True
+                ), unittest.mock.patch("nomad_turbo.ocr_budget.note_embed"), unittest.mock.patch(
+                    "nomad_turbo.ocr_budget.note_zim_embed_call"
+                ):
+                    try:
+                        _embed_width(
+                            _Install(),
+                            type("Pool", (), {"urls": ["http://embed"]})(),
+                            work,
+                            None,
+                            feed,
+                            pipe,
+                            set(),
+                            threading.Event(),
+                            None,
+                            None,
+                            width,
+                        )
+                    finally:
+                        have_two.set()
+                        pipe.close()
+            except Exception as exc:
+                error.append(exc)
+                have_two.set()
+
+        worker = threading.Thread(target=run)
+        worker.start()
+        try:
+            self.assertTrue(have_two.wait(30))
+            worker.join(60)
+        finally:
+            have_two.set()
+            worker.join(60)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(error, [])
+        self.assertEqual(set(accept_at), set(range(expected)))
+        self.assertEqual(set(complete_at), set(range(expected)))
+        for index in range(expected - 1):
+            self.assertLess(accept_at[index + 1], complete_at[index])
+
+    def test_a_slow_upsert_never_overlaps_and_the_cap_stops_further_embeds(self):
+        from nomad_turbo.engine import EMBED_SLICE, UNSTORED_CAP, FileWork, _UpsertPipe, embed_may_start, _embed_width
+        from nomad_turbo.packing import ArticleFeed
+
+        self.assertFalse(embed_may_start(0, UNSTORED_CAP))
+        self.assertFalse(embed_may_start(UNSTORED_CAP, 0))
+        self.assertFalse(embed_may_start(UNSTORED_CAP - 1, 1))
+        self.assertTrue(embed_may_start(0, UNSTORED_CAP - 1))
+        source = self._source("cap-feed")
+        extra = 6
+        width = EMBED_SLICE * (UNSTORED_CAP + extra - 1) + 1
+        feed = ArticleFeed()
+        for index in range(width):
+            feed.add(_article(source, index + 1, [f"chunk {index}"]))
+        release = threading.Event()
+        capped = threading.Event()
+        accepts: list[float] = []
+        over: list[int] = []
+        flight = {"open": 0, "max": 0}
+        inside = {"n": 0}
+        lock = threading.Lock()
+        peaks: list[int] = []
+
+        def fake_embed(_url, _model, texts):
+            with lock:
+                inside["n"] += 1
+                pending = pipe.unstored() + inside["n"]
+                if pending > UNSTORED_CAP:
+                    over.append(pending)
+                accepts.append(time.monotonic())
+            try:
+                return [[0.1] for _text in texts]
+            finally:
+                with lock:
+                    inside["n"] -= 1
+
+        def fake_upsert(_install, points):
+            del points
+            with lock:
+                flight["open"] += 1
+                flight["max"] = max(flight["max"], flight["open"])
+            try:
+                # The cap is wide enough to cover a minute of embeds. Filling
+                # it from this feed takes longer than a short pause.
+                self.assertTrue(release.wait(90))
+            finally:
+                with lock:
+                    flight["open"] -= 1
+
+        self._use_upsert(fake_upsert)
+        work = FileWork(host=Path("cap.zim"), kind="zim", source=source)
+        pipe = _UpsertPipe()
+        error = []
+        done = threading.Event()
+
+        def run():
+            try:
+                with unittest.mock.patch("nomad_turbo.engine.embed", fake_embed), unittest.mock.patch(
+                    "nomad_turbo.engine._wait_to_write", return_value=True
+                ), unittest.mock.patch("nomad_turbo.ocr_budget.note_embed"), unittest.mock.patch(
+                    "nomad_turbo.ocr_budget.note_zim_embed_call"
+                ):
+                    try:
+                        _embed_width(
+                            _Install(),
+                            type("Pool", (), {"urls": ["http://embed"]})(),
+                            work,
+                            None,
+                            feed,
+                            pipe,
+                            set(),
+                            threading.Event(),
+                            None,
+                            None,
+                            width,
+                        )
+                    finally:
+                        release.set()
+                        pipe.close()
+            except Exception as exc:
+                error.append(exc)
+                release.set()
+            finally:
+                done.set()
+
+        worker = threading.Thread(target=run)
+        worker.start()
+        try:
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline:
+                held = pipe.unstored()
+                peaks.append(held)
+                if held >= UNSTORED_CAP and len(accepts) >= UNSTORED_CAP:
+                    capped.set()
+                    break
+                time.sleep(0.01)
+            self.assertTrue(capped.is_set(), f"unstored never reached the cap, peaks={peaks[-5:]} accepts={len(accepts)}")
+            stalled = len(accepts)
+            time.sleep(0.3)
+            self.assertEqual(len(accepts), stalled)
+            self.assertLessEqual(pipe.unstored(), UNSTORED_CAP)
+            self.assertEqual(flight["max"], 1)
+            self.assertEqual(over, [])
+            release.set()
+            self.assertTrue(done.wait(60))
+        finally:
+            release.set()
+            worker.join(60)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(error, [])
+        self.assertGreater(len(accepts), stalled)
+        self.assertLessEqual(max(peaks), UNSTORED_CAP)
+        self.assertEqual(flight["max"], 1)
+        self.assertEqual(work.chunks, width)
+
+    def test_an_upsert_that_finishes_during_a_request_accepts_the_next_slice(self):
+        """Room that opens while a request is running accepts the next slice first.
+
+        The cap is full: one blocked upsert plus the slices still in flight.
+        Releasing that upsert must accept the extra slice before those slices
+        are released, so the embedder is not left idle until they return.
+        """
+        from nomad_turbo.engine import EMBED_SLICE, UNSTORED_CAP, FileWork, _UpsertPipe, embed_may_start, _embed_width
+        from nomad_turbo.packing import ArticleFeed
+
+        self.assertFalse(embed_may_start(1, UNSTORED_CAP - 1))
+        self.assertTrue(embed_may_start(0, UNSTORED_CAP - 1))
+        source = self._source("cap-opens-during-wait")
+        slices = UNSTORED_CAP + 1
+        width = EMBED_SLICE * slices
+        feed = ArticleFeed()
+        for index in range(width):
+            feed.add(_article(source, index + 1, [f"chunk {index}"]))
+        started = [threading.Event() for _index in range(slices)]
+        finished = [threading.Event() for _index in range(slices)]
+        release_embed = [threading.Event() for _index in range(slices)]
+        release_upsert = threading.Event()
+        upsert_entered = threading.Event()
+        lock = threading.Lock()
+        order: list[int] = []
+
+        def fake_embed(_url, _model, texts):
+            with lock:
+                place = len(order)
+                order.append(place)
+            if place >= slices:
+                raise AssertionError(f"accepted {place + 1} slices, the width only has {slices}")
+            started[place].set()
+            release_embed[place].wait(30)
+            finished[place].set()
+            return [[0.1] for _text in texts]
+
+        def fake_upsert(_install, points):
+            del points
+            upsert_entered.set()
+            release_upsert.wait(30)
+
+        def release_all() -> None:
+            release_upsert.set()
+            for event in release_embed:
+                event.set()
+
+        self._use_upsert(fake_upsert)
+        work = FileWork(host=Path("during.zim"), kind="zim", source=source)
+        pipe = _UpsertPipe()
+        error: list[BaseException] = []
+
+        def run():
+            try:
+                with unittest.mock.patch("nomad_turbo.engine.embed", fake_embed), unittest.mock.patch(
+                    "nomad_turbo.engine._wait_to_write", return_value=True
+                ), unittest.mock.patch("nomad_turbo.ocr_budget.note_embed"), unittest.mock.patch(
+                    "nomad_turbo.ocr_budget.note_zim_embed_call"
+                ):
+                    try:
+                        _embed_width(
+                            _Install(),
+                            type("Pool", (), {"urls": ["http://embed"]})(),
+                            work,
+                            None,
+                            feed,
+                            pipe,
+                            set(),
+                            threading.Event(),
+                            None,
+                            None,
+                            width,
+                        )
+                    finally:
+                        release_all()
+                        pipe.close()
+            except BaseException as exc:
+                error.append(exc)
+                release_all()
+
+        worker = threading.Thread(target=run)
+        worker.start()
+        try:
+            for index in range(UNSTORED_CAP):
+                self.assertTrue(started[index].wait(30), f"slice {index} was not accepted")
+            self.assertFalse(started[UNSTORED_CAP].is_set())
+            release_embed[0].set()
+            self.assertTrue(upsert_entered.wait(30), "the first upsert did not start")
+            time.sleep(0.2)
+            self.assertFalse(
+                started[UNSTORED_CAP].is_set(),
+                "the extra slice was accepted while the cap was still full",
+            )
+            self.assertGreaterEqual(pipe.unstored(), 1)
+            self.assertFalse(finished[1].is_set())
+            release_upsert.set()
+            self.assertTrue(
+                started[UNSTORED_CAP].wait(30),
+                "the extra slice was not accepted when the upsert finished",
+            )
+            self.assertFalse(finished[1].is_set())
+            self.assertFalse(release_embed[1].is_set())
+        finally:
+            release_all()
+            worker.join(60)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(error, [])
+        self.assertEqual(len(order), slices)
+        self.assertEqual(work.chunks, width)
 
     def test_the_shipped_store_syncs_the_ledger_under_one_tenth_of_the_long_chunks(self):
         if shutil.which("strace") is None:

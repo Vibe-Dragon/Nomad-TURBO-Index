@@ -265,9 +265,11 @@ class BudgetTest(unittest.TestCase):
             arm,
             current_cap,
             embedding_file_is_long_zim,
+            note_embed,
             note_long_zim,
             ocr_worker_limit,
             set_runtime,
+            set_worker_max,
         )
         from nomad_turbo.passes import classify_entry, merge_page, normalize_ocr_quality
 
@@ -281,12 +283,26 @@ class BudgetTest(unittest.TestCase):
             self.assertEqual(current_cap(), allowance)
             self.assertEqual(path.read_text(encoding="utf-8").strip(), str(allowance))
             note_long_zim(True)
+            self.assertEqual(current_cap(), allowance)
+            self.assertEqual(path.read_text(encoding="utf-8").strip(), str(allowance))
+            note_embed(True)
             capped = int(path.read_text(encoding="utf-8").strip())
             self.assertEqual(current_cap(), capped)
             self.assertLess(capped, allowance)
-            note_long_zim(False)
+            note_embed(False)
             self.assertEqual(current_cap(), allowance)
             self.assertEqual(path.read_text(encoding="utf-8").strip(), str(allowance))
+            set_worker_max(6, cpus=12)
+            self.assertEqual(current_cap(), 6)
+            self.assertEqual(path.read_text(encoding="utf-8").strip(), "6")
+            note_embed(True)
+            self.assertEqual(current_cap(), capped)
+            self.assertLess(capped, 6)
+            note_embed(False)
+            self.assertEqual(current_cap(), 6)
+            note_long_zim(False)
+            self.assertEqual(current_cap(), 6)
+            self.assertEqual(path.read_text(encoding="utf-8").strip(), "6")
             self.assertEqual(normalize_ocr_quality("high"), "high")
             self.assertTrue(embedding_file_is_long_zim("zim", 256))
             self.assertFalse(embedding_file_is_long_zim("zim", 40))
@@ -305,6 +321,7 @@ class BudgetTest(unittest.TestCase):
         from nomad_turbo.ocr_budget import (
             arm,
             current_cap,
+            note_embed,
             note_long_zim,
             note_zim_embed_call,
             ocr_worker_limit,
@@ -323,38 +340,53 @@ class BudgetTest(unittest.TestCase):
             long = LONG_CALL_TOKENS
             self.assertEqual(current_cap(), allowance)
 
+            def during(kind: str, tokens: int) -> int:
+                note_embed(True)
+                try:
+                    note_zim_embed_call(kind, tokens)
+                    return current_cap()
+                finally:
+                    note_embed(False)
+
             for _ in range(LONG_CALL_SAMPLES):
-                note_zim_embed_call("zim", short)
+                self.assertEqual(during("zim", short), allowance)
             self.assertEqual(current_cap(), allowance)
             self.assertEqual(path.read_text(encoding="utf-8").strip(), str(allowance))
 
             for _ in range(LONG_CALL_SAMPLES - 1):
-                note_zim_embed_call("zim", long)
-                self.assertEqual(current_cap(), allowance)
-            note_zim_embed_call("zim", long)
-            capped = int(path.read_text(encoding="utf-8").strip())
-            self.assertEqual(current_cap(), capped)
+                self.assertEqual(during("zim", long), allowance)
+            capped = during("zim", long)
             self.assertLess(capped, allowance)
+            self.assertEqual(current_cap(), allowance)
+            self.assertEqual(path.read_text(encoding="utf-8").strip(), str(allowance))
+            note_embed(True)
+            self.assertEqual(current_cap(), capped)
+            note_embed(False)
+            self.assertEqual(current_cap(), allowance)
 
             for _ in range(LONG_CALL_SAMPLES - 1):
-                note_zim_embed_call("zim", short)
-                self.assertEqual(current_cap(), capped)
-            note_zim_embed_call("zim", short)
+                self.assertEqual(during("zim", short), capped)
+            self.assertEqual(during("zim", short), allowance)
             self.assertEqual(current_cap(), allowance)
             self.assertEqual(path.read_text(encoding="utf-8").strip(), str(allowance))
 
             for _ in range(LONG_CALL_SAMPLES):
-                note_zim_embed_call("pdf", long)
+                self.assertEqual(during("pdf", long), allowance)
             self.assertEqual(current_cap(), allowance)
             self.assertEqual(path.read_text(encoding="utf-8").strip(), str(allowance))
 
-            for _ in range(LONG_CALL_SAMPLES):
-                note_zim_embed_call("zim", long)
+            for _ in range(LONG_CALL_SAMPLES - 1):
+                self.assertEqual(during("zim", long), allowance)
+            self.assertLess(during("zim", long), allowance)
+            self.assertEqual(current_cap(), allowance)
+            note_embed(True)
             self.assertLess(current_cap(), allowance)
             note_long_zim(False)
             self.assertEqual(current_cap(), allowance)
+            note_embed(False)
+            self.assertEqual(current_cap(), allowance)
             self.assertEqual(path.read_text(encoding="utf-8").strip(), str(allowance))
-            note_zim_embed_call("zim", long)
+            self.assertEqual(during("zim", long), allowance)
             self.assertEqual(current_cap(), allowance)
         finally:
             disarm()
@@ -471,6 +503,41 @@ class BudgetTest(unittest.TestCase):
             "inner.pack_start(self.settings_toggles", 1
         )[0]
         self.assertLess(settings.index("self.ocr_worker_row"), settings.index("self.zim_documents"))
+
+    def test_stop_kills_the_extract_client_before_closing_its_pipes(self):
+        from unittest.mock import patch
+
+        from nomad_turbo.runtime import release_extract
+
+        order: list[str] = []
+
+        class Stream:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def close(self) -> None:
+                order.append("close-" + self.name)
+
+        class Proc:
+            stdout = Stream("stdout")
+            stderr = Stream("stderr")
+
+            def poll(self):
+                return None
+
+            def kill(self) -> None:
+                order.append("kill")
+
+            def wait(self, timeout=None):
+                order.append("wait")
+                return -9
+
+        with patch("nomad_turbo.runtime.stop_named") as stop:
+            release_extract(Proc())
+        stop.assert_called_once_with(["nomad-turbo-extract"])
+        self.assertLess(order.index("kill"), order.index("close-stdout"))
+        self.assertLess(order.index("kill"), order.index("close-stderr"))
+        self.assertLess(order.index("wait"), order.index("close-stdout"))
 
 
 class PageTextTest(unittest.TestCase):

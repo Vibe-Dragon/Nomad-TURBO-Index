@@ -1,6 +1,6 @@
 # NOMAD Turbo
 
-[Nomad TURBO Index](https://github.com/Vibe-Dragon/Nomad-TURBO-Index) speeds up a stock [Project NOMAD](https://github.com/Crosstalk-Solutions/project-nomad) knowledge base from outside the admin container. It detects the machine it is on and sizes one embed call from that hardware. This copy was tested with Project NOMAD 1.35.2.
+[Nomad TURBO Index](https://github.com/Vibe-Dragon/Nomad-TURBO-Index) speeds up a stock [Project NOMAD](https://github.com/Crosstalk-Solutions/project-nomad) knowledge base from outside the admin container. It detects the machine it is on and sizes one embed call from that hardware. This copy was tested with Project NOMAD 1.35.3.
 
 ![Nomad TURBO Index](docs/screenshot.png)
 
@@ -8,7 +8,7 @@ Turbo does not edit compose and does not copy itself into the admin image. It wr
 
 ## Install
 
-The current package is [`nomad-turbo_1.3.3_all.deb`](nomad-turbo_1.3.3_all.deb) at the top of this repository. Older packages are in [`old-versions/`](old-versions/).
+The current package is [`nomad-turbo_1.3.4_all.deb`](nomad-turbo_1.3.4_all.deb) at the top of this repository. Older packages are in [`old-versions/`](old-versions/).
 
 Open the `.deb` from the file manager and install it. That does not start indexing and does not delete stored points, ZIM files, or uploads.
 
@@ -18,11 +18,11 @@ To build the package from this tree, run `packaging/build-deb.sh`. It writes `di
 
 ## What is different
 
-Checked against Project NOMAD 1.35.2. The [comparison](docs/vs-stock.md) is the detailed breakdown.
+Checked against Project NOMAD 1.35.3. The [comparison](docs/vs-stock.md) is the detailed breakdown.
 
 - Turbo runs outside the admin container and uses its own embed server. Stock still queues `file-embeddings` jobs of 8 chunks.
 - A long page is kept. Turbo splits a chunk that would be too long for the embedder. Stock truncates a chunk that estimates over 1600 tokens.
-- Stock 1.35.2 seeks the next ZIM batch with a dirent cursor. Turbo keeps one reader open, stores the path and the dirent, and checks the path after the seek.
+- Stock 1.35.3 seeks the next ZIM batch with a dirent cursor. Turbo keeps one reader open, stores the path and the dirent, and checks the path after the seek.
 - Turbo reads upload PDFs and pictures itself. A PDF page is drawn when it has no text, or when **OCR every PDF** is on. Stock reads uploads inside the admin container, and a ZIM walk there is still HTML only.
 - Turbo pauses only file embedding and puts the ingest policy back to the value found at Start.
 

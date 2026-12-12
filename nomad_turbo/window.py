@@ -21,8 +21,11 @@ from nomad_turbo.passes import bar_color, normalize_ocr_quality
 from nomad_turbo.progress import (
     OcrPace,
     ProgressBook,
+    build_document_run,
+    fold_document_tally,
     format_run_stats,
     ocr_note_matches,
+    overlay_document_columns,
     overlay_ocr_columns,
     LOG_PANE_LINES,
     restored_frame,
@@ -100,7 +103,7 @@ from nomad_turbo.slots import (
     pick_gpu,
     safe_call_chunks,
 )
-from nomad_turbo.tips import TIPS
+from nomad_turbo.tips import SURFACE_TIPS, TIPS
 
 log = logging.getLogger("nomad_turbo")
 
@@ -108,7 +111,7 @@ log = logging.getLogger("nomad_turbo")
 REPO_URL = "https://github.com/Vibe-Dragon/Nomad-TURBO-Index"
 NOMAD_REPO_URL = "https://github.com/Crosstalk-Solutions/project-nomad"
 # The README's tested-version sentence uses this same fact.
-TESTED_NOMAD_VERSION = "1.35.2"
+TESTED_NOMAD_VERSION = "1.35.3"
 
 
 def about_facts() -> dict[str, str]:
@@ -691,8 +694,12 @@ class _Window:
         self.host_total_mib = memory[0] if memory else 0
         self.cpu_count = os.cpu_count() or 1
         self.tick = 0
-        self.queue_window = None
+        self._queue_visible = False
+        self._queue_split_ready = False
         self._queue_drag = False
+        self.statistics_window = None
+        self._statistics_generation = 0
+        self._statistics_collection = None
         self._queue_boards = None
         self._queue_order = {"embed": [], "ocr": []}
         self._queue_locked = {"embed": [], "ocr": []}
@@ -797,6 +804,14 @@ class _Window:
         header.pack_start(order_label, False, False, 0)
         header.pack_start(self.order_combo, False, False, 0)
         header.pack_start(self.hide_finished, False, False, 0)
+        self.explain_check = gtk.ToggleButton(label="Show explanations")
+        self.explain_check.set_tooltip_text(TIPS["show_explanations"])
+        self.explain_check.set_valign(gtk.Align.CENTER)
+        self.explain_check.set_active(bool(getattr(install, "show_explanations", False)))
+        self.explain_check.connect("toggled", self.on_show_explanations)
+        # On the clipping header row. Its own row under the header pushed a
+        # short window past the floor the controls were fitted to.
+        header.pack_start(self.explain_check, False, False, 0)
         self.version_label = gtk.Label(label=__version__)
         self.version_label.set_halign(gtk.Align.END)
         self.version_label.set_tooltip_text(TIPS["version"])
@@ -813,11 +828,11 @@ class _Window:
             link_label.set_width_chars(8)
         header.pack_end(project, False, False, 0)
         header.pack_end(self.version_label, False, False, 0)
-        self.queue_button = gtk.Button(label="Queue")
-        self.queue_button.set_tooltip_text(TIPS["queue"])
-        self.queue_button.set_valign(gtk.Align.CENTER)
-        self.queue_button.connect("clicked", self.on_queue)
-        header.pack_end(self.queue_button, False, False, 0)
+        self.statistics_button = gtk.Button(label="Statistics")
+        self.statistics_button.set_tooltip_text(TIPS["statistics"])
+        self.statistics_button.set_valign(gtk.Align.CENTER)
+        self.statistics_button.connect("clicked", self.on_statistics)
+        header.pack_end(self.statistics_button, False, False, 0)
         # Order names are wide. A short window clips this row instead of
         # growing past the floor the controls were fitted to.
         header_scroll = gtk.ScrolledWindow()
@@ -827,6 +842,22 @@ class _Window:
         header_scroll.set_propagate_natural_width(False)
         header_scroll.add(header)
         root.pack_start(header_scroll, False, False, 0)
+        self.explain_scroll = gtk.ScrolledWindow()
+        self.explain_scroll.set_policy(gtk.PolicyType.NEVER, gtk.PolicyType.AUTOMATIC)
+        self.explain_scroll.set_shadow_type(gtk.ShadowType.IN)
+        self.explain_scroll.set_propagate_natural_height(True)
+        self.explain_scroll.set_max_content_height(140)
+        self.explain_scroll.set_min_content_height(0)
+        self.explain_box = gtk.Box(orientation=gtk.Orientation.VERTICAL, spacing=6)
+        self.explain_box.set_margin_top(4)
+        self.explain_box.set_margin_bottom(4)
+        self.explain_box.set_margin_start(6)
+        self.explain_box.set_margin_end(6)
+        self.explain_scroll.add(self.explain_box)
+        # Hidden until the user asks. show_all leaves a no-show widget hidden.
+        self.explain_scroll.set_no_show_all(True)
+        self.explain_scroll.set_visible(False)
+        root.pack_start(self.explain_scroll, False, False, 0)
         # Above the pages, not in the log split, so this line does not ride the log bar.
         root.pack_start(self.qdrant_label, False, False, 0)
         root.pack_start(self.activity_label, False, False, 0)
@@ -944,9 +975,7 @@ class _Window:
         self.keep_check = gtk.ToggleButton(label="Stay on")
         self.keep_check.set_active(bool(getattr(install, "keep_control", False)))
         self.keep_check.set_halign(gtk.Align.START)
-        self.keep_check.set_tooltip_text(
-            "Stay on after the last file, and index new files as they arrive. " + TIPS["keep"]
-        )
+        self.keep_check.set_tooltip_text(TIPS["keep"])
         self.keep_check.connect("toggled", self.on_keep)
 
         self.start_button = gtk.Button(label="Start indexing")
@@ -1045,6 +1074,7 @@ class _Window:
         self._build_settings_page()
         self._build_qdrant_page()
         self._build_model_page()
+        self._build_queue_page()
         self._build_about_page()
 
         self.error_check = gtk.ToggleButton(label="Errors")
@@ -1142,6 +1172,8 @@ class _Window:
             self.host_pane.pack2(self.host_panel.widget, False, True)
         root.pack_start(self.host_pane, True, True, 0)
         self._build_tray()
+        self.stack.connect("notify::visible-child-name", self._fill_explanations)
+        self._fill_explanations()
         self.refresh_usage()
 
     def _build_tray(self) -> None:
@@ -1383,6 +1415,7 @@ class _Window:
             save_install(self.install)
         except Exception:
             log.exception("could not save the host setting")
+        self._fill_explanations()
 
     def _show_host(self, shown: bool) -> None:
         """Show or hide the side pane. The sampler runs only while it is shown."""
@@ -1400,6 +1433,86 @@ class _Window:
         self.host_panel.stop()
         if widget.get_parent() is pane:
             pane.remove(widget)
+
+    def on_show_explanations(self, button) -> None:
+        """Remember whether explanations stay on the page, then show or hide them."""
+        self.install.show_explanations = bool(button.get_active())
+        try:
+            save_install(self.install)
+        except Exception:
+            log.exception("could not save the explanation setting")
+        self._fill_explanations()
+
+    def _explanation_label(self, text: str):
+        label = self.gtk.Label(label=text)
+        label.set_name("turbo-explanation")
+        label.set_xalign(0)
+        label.set_line_wrap(True)
+        label.set_max_width_chars(88)
+        label.set_selectable(True)
+        label.set_halign(self.gtk.Align.FILL)
+        label.set_hexpand(True)
+        return label
+
+    def _surface_keys(self) -> list[str]:
+        """Shared tips for the header, the log, and the page now on screen."""
+        page = "index"
+        stack = getattr(self, "stack", None)
+        if stack is not None:
+            page = stack.get_visible_child_name() or "index"
+        keys: list[str] = []
+        seen: set[str] = set()
+        for key in (*SURFACE_TIPS.get("chrome", ()), *SURFACE_TIPS.get(page, ())):
+            if key in seen or key not in TIPS:
+                continue
+            seen.add(key)
+            keys.append(key)
+        return keys
+
+    def _fill_explanations(self, *_args) -> None:
+        """Paint the current page's shared tips, or hide that text."""
+        box = getattr(self, "explain_box", None)
+        scroll = getattr(self, "explain_scroll", None)
+        if box is None or scroll is None:
+            return
+        for child in list(box.get_children()):
+            box.remove(child)
+            child.destroy()
+        show = bool(self.explain_check.get_active())
+        if not show:
+            scroll.hide()
+            scroll.set_no_show_all(True)
+            self._sync_host_explanations()
+            self._sync_statistics_explanations()
+            return
+        for key in self._surface_keys():
+            box.pack_start(self._explanation_label(TIPS[key]), False, False, 0)
+        scroll.set_no_show_all(False)
+        scroll.show_all()
+        self._sync_host_explanations()
+        self._sync_statistics_explanations()
+
+    def _sync_host_explanations(self) -> None:
+        panel = getattr(self, "host_panel", None)
+        if panel is None or not hasattr(panel, "set_explanations"):
+            return
+        show = bool(self.explain_check.get_active()) and bool(self.host_button.get_active())
+        panel.set_explanations(show)
+
+    def _sync_statistics_explanations(self) -> None:
+        box = getattr(self, "statistics_explain", None)
+        if box is None:
+            return
+        for child in list(box.get_children()):
+            box.remove(child)
+            child.destroy()
+        if not bool(self.explain_check.get_active()):
+            box.hide()
+            box.set_no_show_all(True)
+            return
+        box.pack_start(self._explanation_label(TIPS["statistics"]), False, False, 0)
+        box.set_no_show_all(False)
+        box.show_all()
 
     def _place_host_split(self) -> None:
         """Keep the saved host width. The pages keep the rest, down to the squeeze limit."""
@@ -2661,30 +2774,174 @@ class _Window:
         self.refresh_rows()
         self._paint_queue(None)
 
-    def on_queue(self, *_args) -> None:
-        """Show the embed queue and the OCR queue. A second click raises that window."""
-        window = getattr(self, "queue_window", None)
+    def on_statistics(self, *_args) -> None:
+        """Show the statistics window. A second click raises the one already open."""
+        window = getattr(self, "statistics_window", None)
         if window is not None:
             window.present()
             return
-        self._open_queue_window()
+        self._open_statistics_window()
 
-    def _open_queue_window(self) -> None:
+    def _open_statistics_window(self) -> None:
         gtk = self.gtk
-        window = gtk.Window(title="Queue")
-        window.set_modal(False)
+        window = gtk.Window(title="Statistics")
+        window.set_default_size(640, 560)
         window.set_transient_for(self.window)
         window.set_destroy_with_parent(True)
-        window.set_default_size(960, 560)
+        window.set_modal(False)
+        window.connect("destroy", self._on_statistics_destroy)
+        outer = gtk.Box(orientation=gtk.Orientation.VERTICAL, spacing=8)
+        outer.set_border_width(12)
+        self.statistics_explain = gtk.Box(orientation=gtk.Orientation.VERTICAL, spacing=4)
+        self.statistics_explain.set_no_show_all(True)
+        self.statistics_explain.set_visible(False)
+        outer.pack_start(self.statistics_explain, False, False, 0)
+        scroll = gtk.ScrolledWindow()
+        scroll.set_policy(gtk.PolicyType.NEVER, gtk.PolicyType.AUTOMATIC)
+        scroll.set_vexpand(True)
+        body = gtk.Box(orientation=gtk.Orientation.VERTICAL, spacing=4)
+        scroll.add(body)
+        refresh = gtk.Button(label="Refresh")
+        refresh.set_halign(gtk.Align.START)
+        refresh.set_tooltip_text(TIPS["statistics"])
+        refresh.connect("clicked", self._refresh_statistics)
+        outer.pack_start(scroll, True, True, 0)
+        outer.pack_start(refresh, False, False, 0)
+        window.add(outer)
+        self.statistics_window = window
+        self.statistics_body = body
+        self.statistics_refresh = refresh
+        self._statistics_collection = None
+        self._sync_statistics_explanations()
+        self._refresh_statistics()
+        window.show_all()
+
+    def _on_statistics_destroy(self, window) -> None:
+        if getattr(self, "statistics_window", None) is window:
+            self.statistics_window = None
+            self.statistics_explain = None
+        self._statistics_generation = getattr(self, "_statistics_generation", 0) + 1
+
+    def _refresh_statistics(self, *_args) -> None:
+        """Read the saved facts again and ask the collection once."""
+        if getattr(self, "statistics_window", None) is None:
+            return
+        self._statistics_collection = None
+        self._paint_statistics()
+        self._ask_statistics_collection()
+
+    def _statistics_inputs(self):
+        from nomad_turbo.run_counts import RunCounts
+        from nomad_turbo.zimdocs import load_document_groups
+
+        stats = getattr(self, "file_stats", None)
         try:
-            origin_x, origin_y = self.window.get_position()
-            width, _height = self.window.get_size()
-            window.move(max(0, origin_x + width + 8), max(0, origin_y))
+            rows = stats.rows() if stats is not None and hasattr(stats, "rows") else []
         except Exception:
-            log.debug("could not place the queue window", exc_info=True)
-        window.connect("destroy", self._on_queue_destroy)
-        root = gtk.Box(orientation=gtk.Orientation.VERTICAL, spacing=8)
-        root.set_border_width(12)
+            log.exception("could not read saved file stats")
+            rows = []
+        try:
+            groups = load_document_groups(state_dir())
+        except Exception:
+            log.exception("could not read inner document lists")
+            groups = ()
+        book = self.session.get_book() if hasattr(self.session, "get_book") else None
+        if book is not None and hasattr(book, "skipped"):
+            skipped = int(getattr(book, "skipped", 0) or 0)
+            bad = int(getattr(book, "bad", 0) or 0)
+        else:
+            counts = RunCounts(state_dir() / "run-counts.json")
+            try:
+                counts.load()
+            except OSError:
+                log.exception("could not read skipped and bad counts")
+            skipped = int(counts.skipped or 0)
+            bad = int(counts.bad or 0)
+        return rows, groups, skipped, bad
+
+    def _paint_statistics(self) -> None:
+        from nomad_turbo.statistics import knowledge_lines, library_sections
+
+        if getattr(self, "statistics_body", None) is None:
+            return
+        rows, groups, skipped, bad = self._statistics_inputs()
+        name = str(getattr(self.install, "collection", "") or "")
+        sections = library_sections(rows, groups, skipped=skipped, bad=bad)
+        sections.append(("Knowledge base", knowledge_lines(name, self._statistics_collection)))
+        self._fill_statistics(sections)
+
+    def _fill_statistics(self, sections) -> None:
+        gtk = self.gtk
+        body = self.statistics_body
+        for child in list(body.get_children()):
+            body.remove(child)
+            child.destroy()
+        for index, (title, lines) in enumerate(sections):
+            heading = gtk.Label()
+            heading.set_markup(f"<span weight='bold'>{self.glib.markup_escape_text(str(title))}</span>")
+            heading.set_halign(gtk.Align.START)
+            if index:
+                heading.set_margin_top(10)
+            body.pack_start(heading, False, False, 0)
+            grid = gtk.Grid(column_spacing=16, row_spacing=4)
+            for row_index, (label, value) in enumerate(lines):
+                caption = gtk.Label(label=str(label))
+                caption.set_xalign(0)
+                shown = gtk.Label(label=str(value))
+                shown.set_xalign(0)
+                shown.set_selectable(True)
+                shown.set_line_wrap(True)
+                shown.set_max_width_chars(56)
+                shown.set_hexpand(True)
+                grid.attach(caption, 0, row_index, 1, 1)
+                grid.attach(shown, 1, row_index, 1, 1)
+            body.pack_start(grid, False, False, 0)
+        body.show_all()
+
+    def _ask_statistics_collection(self) -> None:
+        from nomad_turbo.statistics import read_collection
+
+        self._statistics_generation = getattr(self, "_statistics_generation", 0) + 1
+        generation = self._statistics_generation
+        base = str(getattr(self.install, "qdrant_url", "") or "").rstrip("/")
+        name = str(getattr(self.install, "collection", "") or "")
+        if not base or not name:
+            from nomad_turbo.statistics import collection_view
+
+            self._statistics_collection = collection_view(None)
+            self._paint_statistics()
+            return
+        url = f"{base}/collections/{name}"
+
+        def work() -> None:
+            view = read_collection(url)
+
+            def apply() -> bool:
+                if generation != getattr(self, "_statistics_generation", None):
+                    return False
+                if getattr(self, "statistics_window", None) is None:
+                    return False
+                self._statistics_collection = view
+                self._paint_statistics()
+                return False
+
+            self.glib.idle_add(apply)
+
+        threading.Thread(target=work, name="nomad-turbo-statistics", daemon=True).start()
+
+    def on_queue(self, *_args) -> None:
+        """Show the Queue page. The embed list is on the left and OCR is on the right."""
+        if self.stack.get_visible_child() is None:
+            # The window is not on screen yet. The lists can still be filled.
+            self._queue_visible = True
+            self._paint_queue(None)
+            return
+        self.stack.set_visible_child_name("queue")
+
+    def _build_queue_page(self) -> None:
+        gtk = self.gtk
+        page = gtk.Box(orientation=gtk.Orientation.VERTICAL, spacing=8)
+        page.set_vexpand(True)
         hint = gtk.Label(
             label=(
                 "The file in progress stays put. Drag a waiting file to change what comes next. "
@@ -2695,7 +2952,9 @@ class _Window:
         hint.set_xalign(0)
         hint.set_line_wrap(True)
         hint.set_max_width_chars(80)
-        root.pack_start(hint, False, False, 0)
+        hint.set_tooltip_text(TIPS["queue"])
+        self.queue_hint = hint
+        page.pack_start(hint, False, False, 0)
         paned = gtk.Paned(orientation=gtk.Orientation.HORIZONTAL)
         paned.set_wide_handle(True)
         self.queue_embed_store = gtk.ListStore(*index_store_types())
@@ -2710,12 +2969,27 @@ class _Window:
         ocr_box, self.queue_ocr_caption = self._queue_column("OCR", self.queue_ocr_tree)
         paned.pack1(embed_box, True, False)
         paned.pack2(ocr_box, True, False)
-        paned.set_position(460)
-        root.pack_start(paned, True, True, 0)
-        window.add(root)
-        self.queue_window = window
-        self._paint_queue(None)
-        window.show_all()
+        paned.connect("size-allocate", self._place_queue_split)
+        page.pack_start(paned, True, True, 0)
+        self.stack.add_titled(page, "queue", "Queue")
+        self.queue_page = page
+        self.stack.connect("notify::visible-child-name", self.on_queue_page)
+
+    def on_queue_page(self, stack, *_args) -> None:
+        visible = stack.get_visible_child_name() == "queue"
+        self._queue_visible = visible
+        if visible:
+            self._paint_queue(None)
+
+    def _place_queue_split(self, paned, allocation) -> None:
+        """Start the two columns even. A later drag keeps the place the user left."""
+        if self._queue_split_ready:
+            return
+        width = int(getattr(allocation, "width", 0) or 0)
+        if width < 160:
+            return
+        paned.set_position(width // 2)
+        self._queue_split_ready = True
 
     def _queue_column(self, title: str, tree):
         gtk = self.gtk
@@ -2833,9 +3107,6 @@ class _Window:
         )
         return tree
 
-    def _on_queue_destroy(self, *_args) -> None:
-        self.queue_window = None
-
     def _on_queue_drag_begin(self, *_args) -> None:
         self._queue_drag = True
 
@@ -2894,7 +3165,7 @@ class _Window:
             book.apply_run_clock(kind, epoch)
 
     def _queue_files(self, snap) -> list:
-        """Unfinished library files for the Queue window.
+        """Unfinished library files for the Queue page.
 
         The file-list tick only carries the running row. The queue needs the
         waiting files too, so Shortest ETA first can list what comes next.
@@ -2908,7 +3179,10 @@ class _Window:
         return list(getattr(snap, "files", []) or [])
 
     def _paint_queue(self, snap, reading=None) -> None:
-        if getattr(self, "queue_window", None) is None or self._queue_drag:
+        if not getattr(self, "_queue_visible", False) or self._queue_drag:
+            return
+        # A reading collected before this page was showing has no waiting files.
+        if reading is not None and not bool(getattr(reading, "queue_open", False)):
             return
         if reading is not None:
             files = list(reading.open_files or ())
@@ -3567,7 +3841,7 @@ class _Window:
         else:
             self._paint_rows_from(reading)
         self._paint_queue(reading.snap, reading)
-        self.refresh_stats(reading.snap, view, elapsed=reading.elapsed, from_reading=True)
+        self.refresh_stats(reading.snap, view, elapsed=reading.elapsed, from_reading=True, reading=reading)
         self.refresh_usage(reading)
         if reading.repair is not None:
             self.refresh_repair(reading.repair)
@@ -3577,6 +3851,9 @@ class _Window:
         self._paint_repair_optimize(reading.optimize_live, busy=reading.facts.optimize_busy)
         self._tell_if_finished(view, reading.repair, from_reading=True)
         self._buttons(phase, reading.facts)
+        page = getattr(self, "model_page", None)
+        if page is not None:
+            page._paint_index_note(phase)
         self.refresh_log(reading.log_lines, reset=reading.log_reset)
         if reading.gpu is not None:
             self.live_gpu = reading.gpu
@@ -3646,6 +3923,7 @@ class _Window:
         library_running = [item for item in snap.files if item.state == "running"]
         lane = self.session.lane_view() if hasattr(self.session, "lane_view") else None
         embedding = self.session.embedding_file() if hasattr(self.session, "embedding_file") else None
+        snap = self._fold_documents(snap, embedding, bool(library_running))
         running = pinned_files(library_running, lane, embedding)
         embedding = next((item for item in running if running_column(item) == "embed"), None)
         current = embedding or (running[0] if running else None)
@@ -3658,6 +3936,7 @@ class _Window:
     def _paint_rows_from(self, reading) -> None:
         """File list from a reading. This does not take the book lock or stat the disk."""
         snap = reading.snap
+        self._document_live = getattr(reading, "document_run", None)
         if snap is None:
             self._running_source = ""
             return
@@ -3812,6 +4091,11 @@ class _Window:
             values = (*values[:COL_MARK], mark, *values[COL_MARK + 1 :])
         if item.state == "running":
             note = self._ocr_activity() if ocr_activity is None else ocr_activity
+            live = getattr(self, "_document_live", None)
+            from nomad_turbo.zimdocs import same_document
+
+            if live is not None and same_document(getattr(item, "source", ""), getattr(live, "virtual", "")):
+                return self._overlay_document_values(values, item.name, note, pace_now)
             if ocr_note_matches(note, item.name):
                 pace = None
                 observer = getattr(self, "_ocr_pace", None)
@@ -3863,6 +4147,7 @@ class _Window:
                 self._rewrite_tree_file(source, priorities, activity, snaps=snaps, ocr_activity=ocr_activity, pace_now=pace_now)
         self._tree_indexing_sources = current
         self._tree_indexing = current[0] if current else ""
+        self._paint_open_document(priorities, ocr_activity, pace_now)
         for item in items:
             iterator = self._file_iters.get(item.source)
             if iterator is None:
@@ -3951,6 +4236,7 @@ class _Window:
                     priority=parent in priorities,
                     indexing=doc_state == "running",
                 )
+                values = self._overlay_open_document(values, key, parent, inner, doc_kind, doc_state, priorities, ocr_activity, pace_now)
             elif kind == "file":
                 item = snaps.get(key)
                 if item is None:
@@ -4086,10 +4372,114 @@ class _Window:
         if widget.get_text() != text:
             widget.set_text(text)
 
-    def refresh_stats(self, snap, view: dict, elapsed=None, *, from_reading: bool = False) -> None:
+    def _fold_documents(self, snap, embedding, library_running: bool):
+        """File count for a direct refresh. The published reading already folded its own."""
+        previous = getattr(self, "_document_live", None)
+        rate = None
+        eta = getattr(previous, "eta_seconds", None) if previous is not None else None
+        if previous is not None and isinstance(embedding, dict):
+            from nomad_turbo.zimdocs import virtual_from_embedding
+
+            virtual = virtual_from_embedding(str(embedding.get("source") or ""))
+            if virtual and virtual == getattr(previous, "virtual", ""):
+                rate = previous.chunks_per_second
+        run = build_document_run(
+            getattr(self, "_doc_groups", ()),
+            embedding,
+            library_running=library_running,
+            chunks_per_second=rate,
+            eta_seconds=eta,
+        )
+        self._document_live = run
+        folded = fold_document_tally(snap, run)
+        return snap if folded is None else folded
+
+    def _overlay_document_values(self, values, name: str, ocr_activity: str, pace_now):
+        """chk/s for the document being stored. OCR pages fill art/min and ETA."""
+        live = getattr(self, "_document_live", None)
+        chunks = int(getattr(live, "chunks", 0) or 0)
+        rate = getattr(live, "chunks_per_second", None)
+        values = overlay_document_columns(values, chunks=chunks, chunks_per_second=rate)
+        note = ocr_activity or ""
+        if name and ocr_note_matches(note, name):
+            pace = None
+            observer = getattr(self, "_ocr_pace", None)
+            if observer is not None:
+                pace = observer.observe(note, now=pace_now)
+            self._painted_ocr_rate = pace
+            values = overlay_ocr_columns(values, note, pace)
+        return values
+
+    def _overlay_open_document(self, values, key, parent, inner, kind, state, priorities, ocr_activity, pace_now):
+        """The open tree row for the document the embed face names."""
+        live = getattr(self, "_document_live", None)
+        if live is None or getattr(live, "virtual", "") != key or state in ("indexed", "skipped"):
+            return values
+        if state != "running":
+            from nomad_turbo.zimdocs import document_file_row
+
+            values = document_file_row(
+                parent,
+                inner,
+                kind,
+                "running",
+                priority=parent in priorities,
+                indexing=True,
+            )
+        leaf = (inner or "").replace("\\", "/").rsplit("/", 1)[-1]
+        return self._overlay_document_values(values, leaf, ocr_activity or "", pace_now)
+
+    def _paint_open_document(self, priorities, ocr_activity, pace_now) -> None:
+        """Keep the open document row moving between library rebuilds."""
+        live = getattr(self, "_document_live", None)
+        virtual = getattr(live, "virtual", "") if live is not None else ""
+        if not virtual:
+            return
+        iterator = self._file_iters.get(virtual)
+        info = getattr(self, "_doc_rows", {}).get(virtual)
+        if iterator is None or not info:
+            return
+        parent, inner, kind, state = info
+        if state in ("indexed", "skipped"):
+            return
+        from nomad_turbo.zimdocs import document_file_row
+
+        values = document_file_row(
+            parent,
+            inner,
+            kind,
+            "running" if state == "waiting" else state,
+            priority=parent in priorities,
+            indexing=True,
+        )
+        leaf = (inner or "").replace("\\", "/").rsplit("/", 1)[-1]
+        values = self._overlay_document_values(values, leaf, ocr_activity or "", pace_now)
+        self._set_row(self.store, iterator, values)
+
+    def _document_pages(self, documents, reading) -> float | None:
+        """Pages per minute while OCR is reading the document on the stats line."""
+        if documents is None or not documents.active or documents.library_running:
+            return None
+        name = documents.name or ""
+        if reading is None:
+            activity = self._ocr_activity()
+            moment = None
+        else:
+            activity = reading.ocr_activity or ""
+            moment = reading.painted_at
+        if not name or not activity or not ocr_note_matches(activity, name):
+            return None
+        observer = getattr(self, "_ocr_pace", None)
+        if observer is None:
+            return None
+        return observer.observe(activity, now=moment)
+
+    def refresh_stats(self, snap, view: dict, elapsed=None, *, from_reading: bool = False, reading=None) -> None:
         if not from_reading and elapsed is None and self.started_at:
             elapsed = max(0, int(time.monotonic() - self.started_at))
-        text = format_run_stats(view["phase"], elapsed, snap)
+        documents = getattr(reading, "document_run", None) if reading is not None else getattr(self, "_document_live", None)
+        pages = self._document_pages(documents, reading)
+        text = format_run_stats(view["phase"], elapsed, snap, documents=documents, pages_per_minute=pages)
         self._show(self.stats, text)
         self.stats.set_tooltip_text(f"{text}\n{TIPS['stats']}".strip() if text else TIPS["stats"])
 

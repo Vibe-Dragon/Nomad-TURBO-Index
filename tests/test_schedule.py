@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -430,6 +431,7 @@ class OrderTest(unittest.TestCase):
             self.assertEqual(name, "nomad-turbo-zimdate")
             self.assertNotEqual(name, "nomad-turbo-extract")
             self.assertIn("--meta-only", command)
+            self.assertIn("/app/zim-order.mjs", " ".join(command))
             self.assertNotIn("--skip", command)
             seen = {}
 
@@ -1871,6 +1873,16 @@ def _tree_keys(store, parent=None):
     return rows
 
 
+def _widget_text(widget) -> str:
+    parts = []
+    if hasattr(widget, "get_text"):
+        parts.append(widget.get_text() or "")
+    if hasattr(widget, "get_children"):
+        for child in widget.get_children():
+            parts.append(_widget_text(child))
+    return "\n".join(parts)
+
+
 class LibraryTreeTest(unittest.TestCase):
     def test_uploads_and_zims_keep_their_directories(self):
         items = [
@@ -2059,17 +2071,27 @@ class IndexPageControlsTest(unittest.TestCase):
                 self.assertEqual(int(round(app.ocr_worker_scale.get_value())), limit)
             else:
                 self.assertIsNone(app.install.ocr_worker_max)
-            self.assertEqual(app.queue_button.get_label(), "Queue")
-            self.assertIn("priority", app.queue_button.get_tooltip_text().lower())
-            self.assertNotIn(app.queue_button, app.run_group.get_children())
-            header = app.queue_button.get_parent()
-            self.assertIs(header, app.order_combo.get_parent())
+            header = app.order_combo.get_parent()
             children = header.get_children()
-            self.assertLess(children.index(app.queue_button), children.index(app.version_label))
             self.assertLess(children.index(app.version_label), children.index(app.project_link))
+            self.assertLess(children.index(app.statistics_button), children.index(app.version_label))
+            self.assertEqual(app.statistics_button.get_label(), "Statistics")
+            self.assertIn("collection", app.statistics_button.get_tooltip_text().lower())
+            self.assertIn("does not start indexing", app.statistics_button.get_tooltip_text().lower())
+            self.assertIs(app.statistics_button.get_parent(), header)
+            self.assertIsNone(app.statistics_window)
+            self.assertNotIn("Queue", [getattr(child, "get_label", lambda: "")() for child in children])
+            titles = [app.stack.child_get_property(child, "title") for child in app.stack.get_children()]
+            self.assertNotIn("Statistics", titles)
+            self.assertEqual(
+                titles,
+                ["Index", "Repair", "Settings", "Qdrant", "Models", "Queue", "About"],
+            )
+            self.assertIn("priority", app.queue_hint.get_tooltip_text().lower())
+            self.assertIn("200", app.queue_hint.get_text())
+            self.assertIs(app.queue_page.get_parent(), app.stack)
             app.on_queue()
-            self.assertEqual(app.queue_window.get_title(), "Queue")
-            self.assertFalse(app.queue_window.get_modal())
+            self.assertTrue(app._queue_visible)
             self.assertEqual(app.queue_embed_caption.get_text(), "Embedding")
             self.assertEqual(app.queue_ocr_caption.get_text(), "OCR")
             self.assertEqual(
@@ -2081,9 +2103,8 @@ class IndexPageControlsTest(unittest.TestCase):
                 ["File", "File type", "Status", "Progress", "Articles", "art/min", "Chunks", "ETA"],
             )
             app.on_queue()
-            self.assertTrue(app.queue_window.get_visible())
-            app.queue_window.destroy()
-            self.assertIsNone(app.queue_window)
+            self.assertTrue(app._queue_visible)
+            self.assertIsNone(getattr(app, "queue_window", None))
             for widget in (
                 app.host_button,
                 app.hide_finished,
@@ -2386,6 +2407,16 @@ class IndexPageControlsTest(unittest.TestCase):
             for _ in range(40):
                 while Gtk.events_pending():
                     Gtk.main_iteration_do(False)
+            self.assertEqual(app.stack.get_visible_child_name(), "index")
+            app.on_queue()
+            self.assertEqual(app.stack.get_visible_child_name(), "queue")
+            self.assertTrue(app._queue_visible)
+            app.stack.set_visible_child_name("index")
+            for _ in range(5):
+                while Gtk.events_pending():
+                    Gtk.main_iteration_do(False)
+            self.assertEqual(app.stack.get_visible_child_name(), "index")
+            self.assertFalse(app._queue_visible)
 
             def starts(tree):
                 x = 0
@@ -2405,6 +2436,32 @@ class IndexPageControlsTest(unittest.TestCase):
                     Gtk.main_iteration_do(False)
             self.assertEqual(app.file_tree.get_columns()[2].get_fixed_width(), 130)
             self.assertEqual(starts(app.now_tree), starts(app.file_tree))
+            app.on_statistics()
+            opened = app.statistics_window
+            self.assertIsNotNone(opened)
+            self.assertFalse(opened.get_modal())
+            app.on_statistics()
+            self.assertIs(app.statistics_window, opened)
+            answered = False
+            for _ in range(80):
+                while Gtk.events_pending():
+                    Gtk.main_iteration_do(False)
+                if "The collection did not answer." in _widget_text(app.statistics_body):
+                    answered = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(answered)
+            self.assertIn("Library", _widget_text(app.statistics_body))
+            self.assertIn("Knowledge base", _widget_text(app.statistics_body))
+            app.statistics_refresh.clicked()
+            self.assertIs(app.statistics_window, opened)
+            opened.destroy()
+            for _ in range(5):
+                while Gtk.events_pending():
+                    Gtk.main_iteration_do(False)
+            self.assertIsNone(app.statistics_window)
+            self.assertEqual(app.stack.get_visible_child_name(), "index")
+            self.assertGreater(app.now_tree.get_allocated_width(), 400)
         finally:
             from nomad_turbo.ocr_budget import reset_pressure
 

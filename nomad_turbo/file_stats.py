@@ -377,6 +377,11 @@ class FileStats:
                 return None
             return FileStat(**asdict(row))
 
+    def rows(self) -> list[FileStat]:
+        """A copy of every remembered file."""
+        with self._lock:
+            return [FileStat(**asdict(row)) for row in self._rows.values()]
+
     def forget(self, source: str) -> bool:
         with self._lock:
             if source not in self._rows:

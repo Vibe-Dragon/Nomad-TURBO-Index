@@ -93,8 +93,9 @@ _SEED_LABELS = (
     ("gemma4:26b", "[Stronger / slow / photos] Gemma 4 26B", 5),
     ("hf.co/TrevorJS/gemma-4-26B-A4B-it-uncensored-GGUF:Q4_K_M", "[Uncensored] Gemma 4 26B", 6),
     ("bonsai-2.5:27b", "[Smartest / slower / photos] Bonsai 2.5 27B", 7),
-    ("eriktonon/bonsai-2-uncensored:27b", "[Uncensored] Bonsai 2 27B", 8),
-    ("gpt-oss:20b", "[Strong / slow / text only] GPT 20B", 9),
+    ("bonsai-2.5-uncensored:27b", "[Uncensored] Bonsai 2.5 27B", 8),
+    ("eriktonon/bonsai-2-uncensored:27b", "[Uncensored] Bonsai 2 27B", 9),
+    ("gpt-oss:20b", "[Strong / slow / text only] GPT 20B", 10),
 )
 _SEED_HIDDEN = (
     (BENCHMARK_MODEL, "benchmark", 100),
@@ -909,13 +910,42 @@ def in_use_sentence(name: str, last_model: str | None, tasks_model: str | None) 
     return " ".join(parts)
 
 
+def _local_file(text: str) -> str:
+    """A GGUF path typed into the library box. A library name such as hf.co/... is not one."""
+    text = (text or "").strip()
+    if text.startswith("~/"):
+        text = str(Path.home() / text[2:])
+    if text.lower().endswith(".gguf") or text.startswith("/") or text.startswith("./"):
+        return text
+    return ""
+
+
 def plan_install(*, tag: str, gguf: str, mmproj: str, name: str, confirm: bool, installed: list[str]) -> dict:
     tag = (tag or "").strip()
     gguf = (gguf or "").strip()
     mmproj = (mmproj or "").strip()
     name = (name or "").strip()
+    filed = _local_file(tag)
+    if filed:
+        if gguf and Path(gguf).expanduser() != Path(filed).expanduser():
+            same = False
+            left = Path(gguf).expanduser()
+            right = Path(filed).expanduser()
+            if left.is_file() and right.is_file():
+                same = left.samefile(right)
+            if not same:
+                raise ValueError(
+                    "The library tag is one file and the GGUF box is another. "
+                    "Leave the library tag empty and keep the file in the GGUF box."
+                )
+        gguf = gguf or filed
+        tag = ""
     if tag and gguf:
-        raise ValueError("Install a library tag or a GGUF file, one at a time.")
+        raise ValueError(
+            "Clear the library tag, or clear the GGUF. "
+            "A file on this computer uses the GGUF box and a new name. "
+            "The library tag is only for a download such as gemma4:12b."
+        )
     if not tag and not gguf:
         raise ValueError("Enter a library tag or choose a GGUF file.")
     if mmproj and not gguf:
@@ -1237,8 +1267,86 @@ def chat_payload(name: str, content: str, think: bool) -> dict:
     }
 
 
-def create_payload(name: str, modelfile: str) -> dict:
-    return {"model": name, "modelfile": modelfile, "stream": True}
+def modelfile_overrides(text: str) -> dict:
+    """Parameters, renderer, and parser from a Modelfile. FROM lines stay on the model."""
+    parameters: dict[str, object] = {}
+    renderer = ""
+    parser = ""
+    for line in (text or "").splitlines():
+        if line.startswith("PARAMETER "):
+            rest = line[len("PARAMETER ") :]
+            key, _, raw = rest.partition(" ")
+            key = key.strip()
+            raw = raw.strip()
+            if not key or not raw:
+                continue
+            if re.fullmatch(r"-?\d+", raw):
+                parameters[key] = int(raw)
+            elif re.fullmatch(r"-?\d+\.\d+", raw):
+                parameters[key] = float(raw)
+            else:
+                parameters[key] = raw
+            continue
+        match = _RENDERER_RE.match(line)
+        if match:
+            renderer = match.group(1)
+            continue
+        match = _PARSER_RE.match(line)
+        if match:
+            parser = match.group(1)
+    return {"parameters": parameters, "renderer": renderer, "parser": parser}
+
+
+def digest_file(path: Path) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for block in iter(lambda: handle.read(8 * 1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def blob_dest(models_dir: str, digest: str) -> Path:
+    return Path(models_dir) / "blobs" / f"sha256-{digest}"
+
+
+def create_payload(
+    name: str,
+    modelfile: str = "",
+    *,
+    files: dict[str, str] | None = None,
+    source: str = "",
+    parameters: dict | None = None,
+    renderer: str = "",
+    parser: str = "",
+    template: str = "",
+) -> dict:
+    """Ollama 0.40 create takes files or an existing model. A Modelfile string is rejected."""
+    if modelfile:
+        parsed = modelfile_overrides(modelfile)
+        source = source or name
+        if parameters is None:
+            parameters = parsed["parameters"]
+        renderer = renderer or parsed["renderer"]
+        parser = parser or parsed["parser"]
+    body: dict = {"model": name, "stream": True}
+    if files:
+        body["files"] = files
+        body["template"] = template or "{{ .Prompt }}"
+    elif source:
+        body["from"] = source
+    else:
+        raise ValueError("A model needs a source or a file.")
+    if parameters:
+        body["parameters"] = parameters
+    if renderer:
+        body["renderer"] = renderer
+    if parser:
+        body["parser"] = parser
+    if template and "template" not in body:
+        body["template"] = template
+    return body
 
 
 def reply_ok(payload: object) -> tuple[bool, str]:

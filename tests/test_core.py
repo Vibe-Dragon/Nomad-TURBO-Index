@@ -26,7 +26,12 @@ from nomad_turbo.decisions import (
     file_is_embeddable,
     hold_queue_on_exit,
     offsets_are_safe,
+    device_is_stalled,
+    device_util,
+    knowledge_write_hold,
     parse_io_pressure,
+    UTIL_SAMPLE_SECONDS,
+    WRITE_DEVICE_STALL,
     delete_replaced_edition,
     edition_offered_only,
     partial_row_state,
@@ -139,7 +144,7 @@ class DecisionsTest(unittest.TestCase):
                 io_some_avg10=10,
                 io_full_avg10=50,
             ),
-            "disk",
+            "",
         )
         self.assertEqual(
             write_hold(
@@ -156,6 +161,74 @@ class DecisionsTest(unittest.TestCase):
         self.assertFalse(drop_should_wait("", 0))
         some, full = parse_io_pressure("some avg10=1.5 avg60=0.0 avg300=0.0 total=1\nfull avg10=9.0 avg60=0.0 avg300=0.0 total=2\n")
         self.assertEqual((some, full), (1.5, 9.0))
+
+    def test_a_write_device_stall_holds_and_library_reads_do_not(self):
+        from nomad_turbo.segment_guard import SegmentFacts, segment_upsert_hold
+
+        stalled = write_hold(
+            downloads_pending=False,
+            seconds_since_download=None,
+            io_some_avg10=0,
+            io_full_avg10=0,
+            write_device_util=WRITE_DEVICE_STALL,
+            library_read_busy=False,
+        )
+        self.assertEqual(stalled, "disk")
+        self.assertEqual(
+            write_hold(
+                downloads_pending=False,
+                seconds_since_download=None,
+                io_some_avg10=99,
+                io_full_avg10=99,
+                write_device_util=WRITE_DEVICE_STALL - 0.1,
+                library_read_busy=True,
+            ),
+            "",
+        )
+        self.assertEqual(
+            write_hold(
+                downloads_pending=True,
+                seconds_since_download=0,
+                io_some_avg10=0,
+                io_full_avg10=0,
+                write_device_util=100,
+                library_read_busy=True,
+            ),
+            "download",
+        )
+        self.assertEqual(
+            write_hold(
+                downloads_pending=False,
+                seconds_since_download=10,
+                io_some_avg10=0,
+                io_full_avg10=0,
+                write_device_util=100,
+            ),
+            "settle",
+        )
+        self.assertIsNone(device_util(None, 1000, 1))
+        self.assertIsNone(device_util(0, 1000, UTIL_SAMPLE_SECONDS - 0.01))
+        self.assertAlmostEqual(device_util(0, 900, 1), 90.0)
+        self.assertFalse(device_is_stalled(None))
+        self.assertFalse(device_is_stalled(WRITE_DEVICE_STALL - 0.1))
+        self.assertTrue(device_is_stalled(WRITE_DEVICE_STALL))
+        cap = 4 * 1024 * 1024 * 1024
+        segment = segment_upsert_hold(SegmentFacts(
+            largest_plain_vector_bytes=cap + 1,
+            largest_plain_disk_bytes=100,
+            free_bytes=10**15,
+        )).reason
+        space = segment_upsert_hold(SegmentFacts(
+            largest_plain_vector_bytes=100,
+            largest_plain_disk_bytes=4000,
+            free_bytes=4000,
+        )).reason
+        self.assertEqual(segment, "segment")
+        self.assertEqual(space, "space")
+        self.assertEqual(knowledge_write_hold(segment, "disk"), "segment")
+        self.assertEqual(knowledge_write_hold(space, ""), "space")
+        self.assertEqual(knowledge_write_hold("", "disk"), "disk")
+        self.assertEqual(knowledge_write_hold("", ""), "")
 
     def test_partial_row_blocks_backfill_without_pretending_it_is_done(self):
         self.assertEqual(partial_row_state(None), "pending_decision")
@@ -606,6 +679,63 @@ class SlotsTest(unittest.TestCase):
         still = type("Down", (), {"urls": [], "_start_one": lambda self: (_ for _ in ()).throw(RuntimeError("down"))})()
         with self.assertRaises(RuntimeError):
             require_embedder(still)
+
+    def test_the_embed_server_polls_the_card_instead_of_sleeping_between_forwards(self):
+        from unittest import mock
+
+        from nomad_turbo.discover import Install
+        from nomad_turbo import runtime
+
+        install = Install.__new__(Install)
+        install.network = "nomad"
+        install.models_dir = "/models"
+        install.ollama_image = "ollama/ollama:test"
+        install.embed_model = "nomic-embed-text:v1.5"
+        commands = []
+
+        def run(cmd, check, capture_output, text):
+            commands.append(list(cmd))
+            return mock.Mock(returncode=0)
+
+        def check_output(cmd, text):
+            self.assertEqual(cmd[:3], ["docker", "port", "nomad-turbo-embed"])
+            return "127.0.0.1:32991\n"
+
+        with (
+            mock.patch.object(runtime, "embed_model_path", return_value="/models/blob"),
+            mock.patch.object(runtime, "_remove_ours"),
+            mock.patch.object(runtime.subprocess, "run", side_effect=run),
+            mock.patch.object(runtime.subprocess, "check_output", side_effect=check_output),
+        ):
+            url, name = runtime.start_embedder(install, 0, True, 0, sequences=1)
+        self.assertEqual((url, name), ("http://127.0.0.1:32991", "nomad-turbo-embed"))
+        self.assertEqual(len(commands), 1)
+        cmd = commands[0]
+        self.assertEqual(cmd[cmd.index("-np") + 1], "1")
+        self.assertEqual(cmd[cmd.index("-b") + 1], "8192")
+        self.assertEqual(cmd[cmd.index("-ub") + 1], "8192")
+        self.assertEqual(cmd[cmd.index("-c") + 1], "2048")
+        self.assertEqual(cmd[cmd.index("--poll") + 1], "100")
+        self.assertEqual(cmd[cmd.index("-t") + 1], "1")
+        self.assertEqual(cmd[cmd.index("-tb") + 1], "1")
+        self.assertIn("--embedding", cmd)
+        self.assertNotIn("-lv", cmd)
+        self.assertNotIn("--log-opt", cmd)
+        self.assertNotIn("GGML_CUDA_DISABLE_GRAPHS=1", cmd)
+        self.assertNotIn("GGML_CUDA_GRAPH_OPT=1", cmd)
+
+        commands.clear()
+        with (
+            mock.patch.object(runtime, "embed_model_path", return_value="/models/blob"),
+            mock.patch.object(runtime, "_remove_ours"),
+            mock.patch.object(runtime.subprocess, "run", side_effect=run),
+            mock.patch.object(runtime.subprocess, "check_output", side_effect=check_output),
+        ):
+            runtime.start_embedder(install, 0, False, None, sequences=1)
+        cpu = commands[0]
+        self.assertNotIn("-t", cpu)
+        self.assertNotIn("-tb", cpu)
+        self.assertEqual(cpu[cpu.index("-ngl") + 1], "0")
 
     def test_an_older_session_still_records_the_embed_call(self):
         from nomad_turbo.engine import _note_embed_call
@@ -1751,6 +1881,212 @@ class SpeedTest(unittest.TestCase):
         self.assertEqual(str(caught.exception), "stopped")
         self.assertEqual(dropped, [1])
 
+    def _two_chunks(self):
+        from nomad_turbo.chunking import DOCUMENT_PREFIX
+        from nomad_turbo.packing import SectionDraft
+
+        return ArticleFeed(), PreparedArticle(
+            article={"index": 1, "path": "A"},
+            sections=[SectionDraft(meta={}, payloads=["alpha", "beta"])],
+            inputs=[DOCUMENT_PREFIX + "alpha", DOCUMENT_PREFIX + "beta"],
+            section_for_input=[0, 0],
+        )
+
+    def _embed_one_failure(self, exc):
+        import threading
+        from unittest import mock
+
+        from nomad_turbo.chunking import DOCUMENT_PREFIX
+        from nomad_turbo.engine import FileWork, _embed_width
+
+        feed, prepared = self._two_chunks()
+        feed.add(prepared)
+        dropped = []
+        released = []
+        install = mock.Mock()
+        install.document_prefix = DOCUMENT_PREFIX
+        install.embed_model = "nomic"
+        pool = mock.Mock()
+        pool.urls = ["http://embed"]
+        pool.stop_all = lambda: dropped.append(1)
+        work = FileWork(host=Path("a.zim"), kind="zim", source="/app/storage/zim/a.zim")
+
+        def fake_embed(_url, _model, _texts):
+            raise exc
+
+        with mock.patch("nomad_turbo.engine.embed", fake_embed), mock.patch(
+            "nomad_turbo.engine._release_stuck_embed", side_effect=lambda: released.append(1)
+        ), mock.patch("nomad_turbo.ocr_budget.note_embed"), mock.patch(
+            "nomad_turbo.ocr_budget.note_zim_embed_call"
+        ):
+            stalled = _embed_width(
+                install,
+                pool,
+                work,
+                None,
+                feed,
+                mock.Mock(),
+                set(),
+                threading.Event(),
+                None,
+                None,
+                4,
+            )
+        return stalled, dropped, released, feed, work
+
+    def test_a_child_timeout_skips_one_chunk_and_leaves_the_embedder(self):
+        from nomad_turbo.runtime import ChunkTimedOut
+
+        stalled, dropped, released, feed, work = self._embed_one_failure(ChunkTimedOut(0, "embedder timed out"))
+        self.assertTrue(stalled)
+        self.assertEqual(dropped, [])
+        self.assertEqual(released, [])
+        self.assertEqual(feed.pending(), 1)
+        self.assertEqual(work.bad, 1)
+
+    def test_a_parent_stall_replaces_the_embedder_and_skips_one_chunk(self):
+        from nomad_turbo.runtime import WorkloadEmbedStalled
+
+        stalled, dropped, released, feed, work = self._embed_one_failure(
+            WorkloadEmbedStalled(0, "embedder did not answer")
+        )
+        self.assertTrue(stalled)
+        self.assertEqual(dropped, [1])
+        self.assertEqual(released, [1])
+        self.assertEqual(feed.pending(), 1)
+        self.assertEqual(work.bad, 1)
+
+    def test_three_parent_stalls_leave_the_file_unfinished(self):
+        import threading
+        from unittest import mock
+
+        from nomad_turbo.chunking import DOCUMENT_PREFIX
+        from nomad_turbo.engine import EmbedderUnresponsive, FileWork, _EXTRACT_DONE, _consume_articles
+        from nomad_turbo.runtime import WorkloadEmbedStalled
+
+        dropped = []
+        released = []
+
+        def fake_embed(_url, _model, _texts):
+            raise WorkloadEmbedStalled(0, "embedder did not answer")
+
+        def pull(_timeout):
+            pull.n += 1
+            if pull.n == 1:
+                return {
+                    "title": "Page",
+                    "path": "A",
+                    "index": 1,
+                    "sections": [
+                        {"heading": "One", "text": "alpha words here", "level": 2},
+                        {"heading": "Two", "text": "beta words here", "level": 2},
+                        {"heading": "Three", "text": "gamma words here", "level": 2},
+                    ],
+                }
+            return _EXTRACT_DONE
+
+        pull.n = 0
+        install = mock.Mock()
+        install.document_prefix = DOCUMENT_PREFIX
+        install.embed_model = "nomic"
+        pool = mock.Mock()
+        pool.urls = ["http://embed"]
+        pool.stop_all = lambda: dropped.append(1)
+        work = FileWork(host=Path("a.zim"), kind="zim", source="/app/storage/zim/a.zim")
+        with mock.patch("nomad_turbo.engine._next_call_chunks", return_value=4), mock.patch(
+            "nomad_turbo.engine.embed", fake_embed
+        ), mock.patch(
+            "nomad_turbo.engine._release_stuck_embed", side_effect=lambda: released.append(1)
+        ), mock.patch("nomad_turbo.ocr_budget.note_embed"), mock.patch(
+            "nomad_turbo.ocr_budget.note_zim_embed_call"
+        ):
+            with self.assertRaises(EmbedderUnresponsive):
+                _consume_articles(install, pool, work, threading.Event(), None, set(), pull)
+        self.assertEqual(dropped, [1, 1, 1])
+        self.assertEqual(released, [1, 1, 1])
+        self.assertFalse(work.done)
+
+    def _bundle_embed_error(self, exc):
+        import threading
+        from unittest import mock
+
+        from nomad_turbo.chunking import DOCUMENT_PREFIX
+        from nomad_turbo.engine import FileWork, _index_text_bundle
+
+        root = Path(self._bundle_dir.name)
+        files = []
+        for name, text in (("one.txt", "alpha words here"), ("two.txt", "beta words here")):
+            path = root / name
+            path.write_text(text + "\n", encoding="utf-8")
+            files.append(FileWork(host=path, kind="text", source=str(path)))
+        dropped = []
+        released = []
+        indexed = []
+        install = mock.Mock()
+        install.document_prefix = DOCUMENT_PREFIX
+        install.embed_model = "nomic"
+        pool = mock.Mock()
+        pool.urls = ["http://embed"]
+        pool.stop_all = lambda: dropped.append(1)
+        session = mock.Mock()
+        session.measuring.return_value = False
+        session.index_now.return_value = False
+
+        def fake_embed(_url, _model, _texts):
+            raise exc
+
+        def alone(_install, _pool, item, _stop, _session, _retire, _switch):
+            indexed.append(item.source)
+
+        with mock.patch("nomad_turbo.engine._next_call_chunks", return_value=8), mock.patch(
+            "nomad_turbo.engine._skip_stored_plain", return_value=False
+        ), mock.patch("nomad_turbo.engine._begin_plain_embed"), mock.patch(
+            "nomad_turbo.engine._index_plain", side_effect=alone
+        ), mock.patch("nomad_turbo.engine.embed", fake_embed), mock.patch(
+            "nomad_turbo.engine._release_stuck_embed", side_effect=lambda: released.append(1)
+        ), mock.patch("nomad_turbo.ocr_budget.note_embed"):
+            bundled = _index_text_bundle(
+                install,
+                pool,
+                files[0],
+                threading.Event(),
+                session,
+                None,
+                None,
+                files,
+                set(),
+                [],
+            )
+        return bundled, dropped, released, indexed, [item.source for item in files]
+
+    def test_a_rejected_bundle_does_not_restart_the_embedder(self):
+        import tempfile
+
+        from nomad_turbo.runtime import ChunkRejected
+
+        self._bundle_dir = tempfile.TemporaryDirectory(prefix="nomad-turbo-bundle-")
+        self.addCleanup(self._bundle_dir.cleanup)
+        bundled, dropped, released, indexed, sources = self._bundle_embed_error(ChunkRejected(0, "too long"))
+        self.assertTrue(bundled)
+        self.assertEqual(dropped, [])
+        self.assertEqual(released, [])
+        self.assertEqual(indexed, sources)
+
+    def test_a_stalled_bundle_restarts_then_indexes_files_alone(self):
+        import tempfile
+
+        from nomad_turbo.runtime import WorkloadEmbedStalled
+
+        self._bundle_dir = tempfile.TemporaryDirectory(prefix="nomad-turbo-bundle-")
+        self.addCleanup(self._bundle_dir.cleanup)
+        bundled, dropped, released, indexed, sources = self._bundle_embed_error(
+            WorkloadEmbedStalled(0, "embedder did not answer")
+        )
+        self.assertTrue(bundled)
+        self.assertEqual(dropped, [1])
+        self.assertEqual(released, [1])
+        self.assertEqual(indexed, sources)
+
     def test_stop_leaves_the_rest_of_a_slice_unwritten(self):
         import threading
         from unittest import mock
@@ -2012,11 +2348,312 @@ class SpeedTest(unittest.TestCase):
         self.assertNotEqual(first, store.point_id("/zim/a.zim", "Alpha", "0:Title", 4, "body"))
         self.assertEqual(len(first), 36)
 
+    def test_the_next_slice_is_posted_without_waiting_for_the_rest_of_the_width(self):
+        """A slice already in hand must be posted while the width is still short.
+
+        Filling the whole width first leaves the embed server with nothing
+        to run. The card then reads 0% until that fill finishes.
+        """
+        import threading
+        from unittest import mock
+
+        from nomad_turbo.engine import EMBED_SLICE, FileWork, _EXTRACT_DONE, _consume_articles
+
+        self.assertGreater(EMBED_SLICE, 2)
+        started = threading.Event()
+        long_waits = []
+        ready = [
+            {
+                "title": "Page",
+                "path": "A",
+                "index": 1,
+                "sections": [{"heading": "", "text": "alpha words", "level": 2}],
+            },
+            {
+                "title": "Page",
+                "path": "B",
+                "index": 2,
+                "sections": [{"heading": "", "text": "beta words", "level": 2}],
+            },
+        ]
+
+        def pull(timeout):
+            if ready:
+                return ready.pop(0)
+            if not started.is_set():
+                if timeout >= 0.4:
+                    long_waits.append(timeout)
+                return None
+            return _EXTRACT_DONE
+
+        def fake_embed(_url, _model, texts):
+            started.set()
+            return [[0.1] for _text in texts]
+
+        install = mock.Mock()
+        install.document_prefix = DOCUMENT_PREFIX
+        install.embed_model = "nomic"
+        pool = mock.Mock()
+        pool.urls = ["http://embed"]
+        work = FileWork(host=Path("a.zim"), kind="zim", source="/app/storage/zim/a.zim")
+        with mock.patch("nomad_turbo.engine.EMBED_SLICE", 2), mock.patch(
+            "nomad_turbo.engine._next_call_chunks", return_value=8
+        ), mock.patch("nomad_turbo.engine.embed", fake_embed), mock.patch(
+            "nomad_turbo.engine._store_ready", return_value=None
+        ), mock.patch("nomad_turbo.ocr_budget.note_embed"), mock.patch(
+            "nomad_turbo.ocr_budget.note_zim_embed_call"
+        ):
+            _consume_articles(install, pool, work, threading.Event(), None, set(), pull)
+        self.assertTrue(started.is_set())
+        self.assertEqual(long_waits, [])
+
+    def test_the_next_width_is_posted_while_the_previous_one_is_still_running(self):
+        """A full width already in flight must not block the next slice.
+
+        Waiting for that width to finish leaves the embed server with
+        nothing queued, and the card reads 0% at the boundary.
+        """
+        import threading
+        import time
+        from unittest import mock
+
+        from nomad_turbo.engine import FileWork, _EXTRACT_DONE, _consume_articles
+
+        accepted = []
+        release = threading.Event()
+        first = [
+            {
+                "title": "Page",
+                "path": name,
+                "index": index,
+                "sections": [{"heading": "", "text": f"page {name} words", "level": 2}],
+            }
+            for index, name in enumerate("ABCD", start=1)
+        ]
+        extra = [
+            {
+                "title": "Page",
+                "path": name,
+                "index": index,
+                "sections": [{"heading": "", "text": f"page {name} words", "level": 2}],
+            }
+            for index, name in enumerate("EF", start=5)
+        ]
+
+        def pull(_timeout):
+            if first:
+                return first.pop(0)
+            if accepted and extra:
+                return extra.pop(0)
+            if len(accepted) >= 3 and not extra:
+                return _EXTRACT_DONE
+            return None
+
+        def fake_embed(_url, _model, texts):
+            accepted.append(len(texts))
+            if len(accepted) < 3:
+                release.wait(2)
+            else:
+                release.set()
+            return [[0.1] for _text in texts]
+
+        install = mock.Mock()
+        install.document_prefix = DOCUMENT_PREFIX
+        install.embed_model = "nomic"
+        pool = mock.Mock()
+        pool.urls = ["http://embed"]
+        work = FileWork(host=Path("a.zim"), kind="zim", source="/app/storage/zim/a.zim")
+        started = time.monotonic()
+        with mock.patch("nomad_turbo.engine.EMBED_SLICE", 2), mock.patch(
+            "nomad_turbo.engine._next_call_chunks", return_value=4
+        ), mock.patch("nomad_turbo.engine.embed", fake_embed), mock.patch(
+            "nomad_turbo.engine._store_ready", return_value=None
+        ), mock.patch("nomad_turbo.ocr_budget.note_embed"), mock.patch(
+            "nomad_turbo.ocr_budget.note_zim_embed_call"
+        ):
+            _consume_articles(install, pool, work, threading.Event(), None, set(), pull)
+        self.assertGreaterEqual(len(accepted), 3)
+        self.assertLess(time.monotonic() - started, 2)
+
+
+class EmbedWarmTest(unittest.TestCase):
+    def tearDown(self):
+        import nomad_turbo.runtime as runtime
+
+        runtime._embed_last_token = None
+        runtime._embed_next_descending = False
+
+    def _fake_post(self, reject_count: int | None = None):
+        import nomad_turbo.runtime as runtime
+        from nomad_turbo.runtime import embed_shape_text
+
+        seen: list[list[str]] = []
+
+        def fake(base_url, texts, timeout):
+            self.assertEqual(base_url, "http://embed")
+            self.assertGreater(timeout, 0)
+            seen.append(list(texts))
+            if reject_count is not None and embed_shape_text(reject_count) in texts:
+                body = json.dumps({"error": {"message": "too long"}}).encode()
+                raise urllib.error.HTTPError("http://embed", 400, "Bad Request", None, io.BytesIO(body))
+            return {"data": [{"index": index, "embedding": [0.25]} for index in range(len(texts))]}
+
+        return runtime, seen, fake
+
+    def test_the_server_warms_every_token_count_before_the_first_stored_slice(self):
+        from unittest import mock
+
+        from nomad_turbo.runtime import embed_shape_text, nomic_token_count, wait_embedder
+
+        runtime, seen, fake = self._fake_post()
+        with mock.patch.object(runtime, "_post_embeddings", fake):
+            wait_embedder("http://embed", "nomic", timeout=5, warm_through=40)
+        self.assertEqual(seen[0], ["search_document: ready"])
+        warmed = [text for batch in seen[1:] for text in batch]
+        self.assertEqual(warmed, [embed_shape_text(count) for count in range(1, 41)])
+        self.assertEqual(len(seen[1]), runtime._WARM_BATCH)
+        self.assertEqual(runtime._embed_last_token[0], 40)
+        for count in (1, 7, 16, 270, 2048):
+            self.assertEqual(nomic_token_count(embed_shape_text(count)), count)
+
+    def test_a_shape_the_context_refuses_does_not_stop_the_warm(self):
+        from unittest import mock
+
+        from nomad_turbo.runtime import embed_shape_text, wait_embedder
+
+        runtime, seen, fake = self._fake_post(reject_count=3)
+        with mock.patch.object(runtime, "_post_embeddings", fake):
+            wait_embedder("http://embed", "nomic", timeout=5, warm_through=4)
+        refused = embed_shape_text(3)
+        accepted = [text for batch in seen[1:] if refused not in batch for text in batch]
+        self.assertEqual(
+            accepted,
+            [embed_shape_text(1), embed_shape_text(2), embed_shape_text(4)],
+        )
+        self.assertIn(refused, [text for batch in seen[1:] for text in batch])
+        self.assertEqual(runtime._embed_last_token[0], 4)
+
 
 class EmbedRetryTest(unittest.TestCase):
     def _reject(self, message: str):
         body = json.dumps({"error": {"message": message}}).encode()
         return urllib.error.HTTPError("http://embed", 400, "Bad Request", None, io.BytesIO(body))
+
+    def test_similar_lengths_are_sent_together_and_vectors_stay_in_order(self):
+        import nomad_turbo.runtime as runtime
+        from nomad_turbo.runtime import embed_in_length_order
+
+        runtime._embed_next_descending = False
+        runtime._embed_last_token = None
+        runtime._embed_token_count = len
+        seen = []
+
+        def raw(texts):
+            seen.append(list(texts))
+            return [[float(len(text))] for text in texts]
+
+        try:
+            texts = ["bbbb", "a", "ccc", "dd"]
+            self.assertEqual(embed_in_length_order(raw, texts), [[4.0], [1.0], [3.0], [2.0]])
+            self.assertEqual(seen, [["a", "dd", "ccc", "bbbb"]])
+            seen.clear()
+            # The first request ended on the longest text. The next one starts there.
+            self.assertEqual(embed_in_length_order(raw, ["a", "bb", "ccc"]), [[1.0], [2.0], [3.0]])
+            self.assertEqual(seen, [["ccc", "bb", "a"]])
+            self.assertEqual(embed_in_length_order(raw, ["only"]), [[4.0]])
+        finally:
+            runtime._embed_token_count = None
+            runtime._embed_last_token = None
+
+    def test_token_count_order_beats_character_length(self):
+        import nomad_turbo.runtime as runtime
+        from nomad_turbo.runtime import embed_in_length_order
+
+        runtime._embed_next_descending = False
+        runtime._embed_last_token = None
+        # "aa" is long in tokens and short in characters. "bbbb" is the reverse.
+        runtime._embed_token_count = {"aa": 9, "bbbb": 1, "ccc": 3, "d": 2}.__getitem__
+        seen = []
+
+        def raw(texts):
+            seen.append(list(texts))
+            return [[float(len(text))] for text in texts]
+
+        try:
+            self.assertEqual(
+                embed_in_length_order(raw, ["aa", "bbbb", "ccc", "d"]),
+                [[2.0], [4.0], [3.0], [1.0]],
+            )
+            self.assertEqual(seen, [["bbbb", "d", "ccc", "aa"]])
+        finally:
+            runtime._embed_token_count = None
+            runtime._embed_last_token = None
+
+    def test_slices_of_one_run_stay_in_one_token_walk(self):
+        """Short chunks are visited once per run, not once per slice."""
+        import nomad_turbo.runtime as runtime
+        from nomad_turbo.packing import ArticleFeed, PreparedArticle, SectionDraft
+        from nomad_turbo.runtime import embed_in_length_order
+
+        counts = {"b": 1, "d": 2, "f": 3, "c": 4, "a": 5, "e": 6}
+        runtime._embed_next_descending = False
+        runtime._embed_last_token = None
+        runtime._embed_token_count = counts.__getitem__
+        feed = ArticleFeed()
+        for index, name in enumerate("abcdef"):
+            feed.add(
+                PreparedArticle(
+                    article={"index": index, "path": name},
+                    sections=[SectionDraft(meta={}, payloads=[name])],
+                    inputs=[name],
+                    section_for_input=[0],
+                )
+            )
+        groups = feed.claim_token_run(6, 2, runtime.nomic_token_count, None)
+        self.assertEqual(groups, [["b", "d"], ["f", "c"], ["a", "e"]])
+        sent = []
+
+        def raw(texts):
+            sent.append(list(texts))
+            return [[1.0] for _text in texts]
+
+        try:
+            for group in groups:
+                embed_in_length_order(raw, group)
+        finally:
+            runtime._embed_token_count = None
+            runtime._embed_last_token = None
+        self.assertEqual(sent, [["b", "d"], ["f", "c"], ["a", "e"]])
+        self.assertEqual([counts[text] for group in sent for text in group], [1, 2, 3, 4, 5, 6])
+
+    def test_nomic_token_counts_follow_the_embedder_pieces(self):
+        from nomad_turbo.runtime import nomic_token_count
+
+        self.assertEqual(nomic_token_count("tokenization"), 2)
+        self.assertEqual(nomic_token_count("Hello world."), 3)
+        self.assertEqual(nomic_token_count("don't"), 3)
+        self.assertEqual(nomic_token_count("search_document: Hello"), 5)
+        self.assertEqual(nomic_token_count("naïve"), 1)
+
+    def test_length_order_keeps_a_rejected_chunk_at_its_original_index(self):
+        from nomad_turbo.runtime import embed_in_length_order
+
+        def raw(texts):
+            if "bad" in texts:
+                raise self._reject("input (2177 tokens) is larger than the max context size (2048 tokens)")
+            return [[float(len(text))] for text in texts]
+
+        def post(texts):
+            return embed_in_length_order(raw, texts)
+
+        with self.assertRaises(ChunkRejected) as caught:
+            collect_embeddings(post, ["bbbb", "a", "bad", "dd"], pause=lambda _seconds: None)
+        self.assertEqual(caught.exception.index, 2)
+
+        self.assertEqual(
+            collect_embeddings(post, ["bbbb", "a", "ccc", "dd"], pause=lambda _seconds: None),
+            [[4.0], [1.0], [3.0], [2.0]],
+        )
 
     def test_a_400_points_at_the_one_bad_input(self):
         def post(texts):
@@ -2131,6 +2768,54 @@ class EmbedRetryTest(unittest.TestCase):
         with self.assertRaises(RuntimeError_):
             collect_embeddings(one, ["only"], pause=lambda _seconds: None)
         self.assertEqual(calls, [1])
+
+    def test_a_parent_deadline_is_one_unanswered_chunk(self):
+        from unittest import mock
+
+        from nomad_turbo.live import Workload, WorkloadTimedOut
+        from nomad_turbo.runtime import EMBED_PARENT_WAIT, ChunkTimedOut, WorkloadEmbedStalled, embed
+
+        seen = {}
+
+        class Host:
+            def call(self, qualname, args=(), timeout=None):
+                seen["timeout"] = timeout
+                seen["qualname"] = qualname
+                raise WorkloadTimedOut("workload timed out")
+
+        with mock.patch.object(Workload, "current", return_value=Host()), mock.patch.object(
+            Workload, "inside", return_value=False
+        ):
+            with self.assertRaises(WorkloadEmbedStalled) as caught:
+                embed("http://embed", "nomic", ["hello"])
+        self.assertEqual(seen["timeout"], EMBED_PARENT_WAIT)
+        self.assertEqual(seen["qualname"], "nomad_turbo.runtime:embed")
+        self.assertEqual(caught.exception.index, 0)
+        self.assertIn("did not answer", caught.exception.detail)
+        self.assertNotIsInstance(caught.exception, ChunkTimedOut)
+
+        class Child:
+            def call(self, qualname, args=(), timeout=None):
+                raise ChunkTimedOut(2, "embedder timed out")
+
+        with mock.patch.object(Workload, "current", return_value=Child()), mock.patch.object(
+            Workload, "inside", return_value=False
+        ):
+            with self.assertRaises(ChunkTimedOut) as child:
+                embed("http://embed", "nomic", ["hello"])
+        self.assertIs(type(child.exception), ChunkTimedOut)
+        self.assertEqual(child.exception.index, 2)
+
+        class Other:
+            def call(self, qualname, args=(), timeout=None):
+                raise TimeoutError("timed out")
+
+        with mock.patch.object(Workload, "current", return_value=Other()), mock.patch.object(
+            Workload, "inside", return_value=False
+        ):
+            with self.assertRaises(TimeoutError) as plain:
+                embed("http://embed", "nomic", ["hello"])
+        self.assertIs(type(plain.exception), TimeoutError)
 
 
 class _Node:

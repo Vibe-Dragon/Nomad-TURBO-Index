@@ -908,6 +908,190 @@ class ProgressTest(unittest.TestCase):
         self.assertEqual([(seq, msg) for seq, _level, msg in memory.since(1)], [(2, "two")])
         self.assertEqual(memory.since(2), [])
 
+    def test_closed_documents_join_the_file_count_and_keep_the_size_bar_open(self):
+        from nomad_turbo.progress import DocumentRun, build_document_run, fold_document_tally
+        from nomad_turbo.zimdocs import ZimDocGroup, virtual_source
+
+        wiki = "/app/storage/zim/wiki.zim"
+        groups = (ZimDocGroup(wiki, "wiki.zim", True, 10, 3, 1, "", ()),)
+        face = {
+            "source": wiki + "\nfiles/scan.pdf",
+            "title": "scan.pdf",
+            "chunks": 12,
+        }
+        finished = ProgressBook([CatalogRow("a.zim", "a.zim", "zim", "zim", 1000, "indexed", 10, 10)])
+        snap = finished.snapshot(now=0)
+        self.assertIn("nothing left to index", snap.overall_text)
+        run = build_document_run(groups, face, library_running=False, eta_seconds=125)
+        self.assertEqual(run.virtual, virtual_source(wiki, "files/scan.pdf"))
+        self.assertEqual(run.waiting, 6)
+        self.assertTrue(run.active)
+        folded = fold_document_tally(snap, run)
+        self.assertEqual(folded.done_files, snap.done_files + 4)
+        self.assertEqual(folded.total_files, snap.total_files + 10)
+        self.assertEqual(folded.overall_fraction, snap.overall_fraction)
+        self.assertEqual(
+            folded.overall_text,
+            "100% of library size · 6 documents left · about 2m",
+        )
+        one = build_document_run(
+            (ZimDocGroup(wiki, "wiki.zim", True, 4, 2, 1, "", ()),),
+            None,
+            library_running=False,
+        )
+        self.assertEqual(
+            fold_document_tally(snap, one).overall_text,
+            "100% of library size · 1 document left · ETA measuring",
+        )
+        done = DocumentRun(done=10, total=10, waiting=0)
+        kept = fold_document_tally(snap, done)
+        self.assertIn("nothing left to index", kept.overall_text)
+        self.assertEqual(kept.done_files, snap.done_files + 10)
+        self.assertEqual(kept.total_files, snap.total_files + 10)
+        partial = ProgressBook(
+            [
+                CatalogRow("a.zim", "a.zim", "zim", "zim", 1000, "indexed", 10, 10),
+                CatalogRow("b.zim", "b.zim", "zim", "zim", 1000, "pending"),
+            ]
+        ).snapshot(now=0)
+        self.assertNotIn("nothing left to index", partial.overall_text)
+        moved = fold_document_tally(partial, run)
+        self.assertEqual(moved.overall_text, partial.overall_text)
+        self.assertEqual(moved.overall_fraction, partial.overall_fraction)
+        self.assertEqual(moved.done_files, partial.done_files + 4)
+        self.assertIs(fold_document_tally(snap, DocumentRun()), snap)
+        self.assertIsNone(fold_document_tally(None, run))
+
+    def test_document_pace_fills_the_stats_line_only_while_documents_are_the_work(self):
+        from nomad_turbo.progress import CountPace, DocumentRun, format_run_stats, sample_document_run
+        from nomad_turbo.zimdocs import ZimDocGroup
+
+        wiki = "/app/storage/zim/wiki.zim"
+        book = ProgressBook(
+            [CatalogRow("b.zim", "b.zim", "zim", "zim", 3_000_000, "running", 1000, 4000, chunks=100)]
+        )
+        book.update("b.zim", articles=1000, total=4000, chunks=100, state="running", now=0)
+        book.update("b.zim", articles=1600, total=4000, chunks=700, state="running", now=10)
+        book.note_article("skipped")
+        book.note_article("bad")
+        snap = book.snapshot(now=10)
+        plain = format_run_stats("running", 10, snap)
+        self.assertIn("3,600 articles/min", plain)
+        self.assertIn("3,600 chunks/min", plain)
+        self.assertIn("700 chunks stored", plain)
+        self.assertIn("Skipped 2", plain)
+        self.assertIn("Bad 1", plain)
+        self.assertNotIn("about", plain)
+        groups = (ZimDocGroup(wiki, "wiki.zim", True, 10, 0, 0, "", ()),)
+        face = {"source": wiki + "\nfiles/scan.pdf", "title": "scan.pdf", "chunks": 0}
+        done_pace = CountPace()
+        chunk_pace = CountPace()
+        first = sample_document_run(
+            groups, face, done_pace=done_pace, chunk_pace=chunk_pace, now=0, library_running=False
+        )
+        self.assertIsNone(first.eta_seconds)
+        self.assertIsNone(first.chunks_per_second)
+        self.assertTrue(first.active)
+        later_groups = (ZimDocGroup(wiki, "wiki.zim", True, 10, 2, 0, "", ()),)
+        later_face = {"source": face["source"], "title": "scan.pdf", "chunks": 20}
+        second = sample_document_run(
+            later_groups,
+            later_face,
+            done_pace=done_pace,
+            chunk_pace=chunk_pace,
+            now=10,
+            library_running=False,
+        )
+        self.assertEqual(second.eta_seconds, 40)
+        self.assertAlmostEqual(second.chunks_per_second, 2.0)
+        self.assertEqual(second.waiting, 8)
+        busy = format_run_stats("running", 10, snap, documents=second, pages_per_minute=36)
+        self.assertNotIn("articles/min", busy)
+        self.assertNotIn("3,600 chunks/min", busy)
+        self.assertIn("36 pages/min", busy)
+        self.assertIn("120 chunks/min", busy)
+        self.assertIn("about 40s", busy)
+        self.assertIn("700 chunks stored", busy)
+        self.assertIn("Skipped 2", busy)
+        self.assertIn("Bad 1", busy)
+        from dataclasses import replace
+
+        beside = replace(second, library_running=True)
+        shared = format_run_stats("running", 10, snap, documents=beside, pages_per_minute=36)
+        self.assertIn("3,600 articles/min", shared)
+        self.assertIn("3,600 chunks/min", shared)
+        self.assertNotIn("pages/min", shared)
+        self.assertNotIn("about", shared)
+        between = DocumentRun(
+            done=2,
+            total=10,
+            waiting=8,
+            eta_seconds=80,
+            active=True,
+            library_running=False,
+        )
+        gap = format_run_stats("running", 10, snap, documents=between)
+        self.assertIn("about 80s", gap)
+        self.assertNotIn("articles/min", gap)
+        self.assertNotIn("chunks/min", gap)
+        self.assertNotIn("pages/min", gap)
+        self.assertIn("700 chunks stored", gap)
+        cleared = sample_document_run(
+            later_groups, None, done_pace=done_pace, chunk_pace=chunk_pace, now=11, library_running=False
+        )
+        self.assertEqual(cleared.virtual, "")
+        self.assertIsNone(cleared.chunks_per_second)
+        self.assertIsNone(
+            sample_document_run(
+                later_groups,
+                later_face,
+                done_pace=done_pace,
+                chunk_pace=chunk_pace,
+                now=11,
+                library_running=False,
+            ).chunks_per_second
+        )
+
+    def test_a_running_document_row_shows_chunks_and_ocr_pages(self):
+        from nomad_turbo.progress import CountPace, overlay_document_columns, overlay_ocr_columns
+        from nomad_turbo.schedule import (
+            COL_ARTICLES,
+            COL_ART_MIN,
+            COL_CHUNKS,
+            COL_CHK_S,
+            COL_ETA,
+            COL_STATUS,
+        )
+        from nomad_turbo.zimdocs import document_file_row
+
+        row = document_file_row("/app/storage/zim/wiki.zim", "shelf/scan.pdf", "ocr", "running", indexing=True)
+        shown = overlay_document_columns(row, chunks=12, chunks_per_second=4.2)
+        self.assertEqual(shown[COL_CHUNKS], "12")
+        self.assertEqual(shown[COL_CHK_S], "4")
+        self.assertEqual(shown[COL_ETA], "measuring")
+        self.assertEqual(shown[COL_STATUS], row[COL_STATUS])
+        read = overlay_ocr_columns(shown, ocr_note("scan.pdf", 14, 40), 60)
+        self.assertEqual(read[COL_STATUS], "OCR")
+        self.assertEqual(read[COL_ARTICLES], "14 / 40")
+        self.assertEqual(read[COL_ART_MIN], "60")
+        self.assertEqual(read[COL_ETA], "26s")
+        self.assertEqual(read[COL_CHUNKS], "12")
+        self.assertEqual(read[COL_CHK_S], "4")
+        text = document_file_row("/app/storage/zim/wiki.zim", "shelf/note.docx", "text", "running", indexing=True)
+        plain = overlay_document_columns(text, chunks=3, chunks_per_second=1.2)
+        self.assertEqual(plain[COL_CHK_S], "1")
+        self.assertEqual(plain[COL_ETA], "measuring")
+        self.assertEqual(plain[COL_ARTICLES], text[COL_ARTICLES])
+        blank = overlay_document_columns(text, chunks=0, chunks_per_second=None)
+        self.assertEqual(blank[COL_CHUNKS], text[COL_CHUNKS])
+        self.assertEqual(blank[COL_CHK_S], text[COL_CHK_S])
+        pace = CountPace()
+        self.assertIsNone(pace.observe("done", 1, now=0))
+        self.assertIsNone(pace.observe("done", 1, now=0))
+        self.assertAlmostEqual(pace.observe("done", 3, now=2), 1.0)
+        self.assertIsNone(pace.observe("done", 0, now=3))
+        self.assertIsNone(pace.observe("", 4, now=4))
+
 
 def _stub_install():
     from nomad_turbo.discover import Install
@@ -1400,8 +1584,8 @@ class AboutAndLayoutTest(unittest.TestCase):
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         window = (ROOT / "nomad_turbo" / "window.py").read_text(encoding="utf-8")
         self.assertEqual(facts["version"], __version__)
-        self.assertEqual(TESTED_NOMAD_VERSION, "1.35.2")
-        self.assertGreater(tuple(int(part) for part in __version__.split(".")), (1, 3, 2))
+        self.assertEqual(TESTED_NOMAD_VERSION, "1.35.3")
+        self.assertGreater(tuple(int(part) for part in __version__.split(".")), (1, 3, 3))
         self.assertIn(f"Project NOMAD {TESTED_NOMAD_VERSION}", facts["tested"])
         self.assertIn(f"tested with Project NOMAD {TESTED_NOMAD_VERSION}", readme)
         self.assertIn("docs/faq.md", readme)
@@ -1432,7 +1616,8 @@ class AboutAndLayoutTest(unittest.TestCase):
         ):
             self.assertNotIn(banned, headings)
         comparison = (ROOT / "docs" / "vs-stock.md").read_text(encoding="utf-8")
-        self.assertIn("Project NOMAD 1.35.2", comparison)
+        self.assertIn("Project NOMAD 1.35.3", comparison)
+        self.assertIn("ghcr.io/crosstalk-solutions/project-nomad:v1.35.3", comparison)
         self.assertIn("dirent-cursor batch seek", comparison)
         self.assertIn("resumeAtDirent", comparison)
         self.assertIn("iterByPath().offset", comparison)
@@ -1465,9 +1650,13 @@ class AboutAndLayoutTest(unittest.TestCase):
         released_headings = [line[3:].strip() for line in changelog.splitlines() if line.startswith("## ")]
         self.assertEqual(released_headings[0], __version__)
         notes = changelog.split(f"## {__version__}", 1)[1].split("\n## ", 1)[0]
-        self.assertIn("Models", notes)
-        self.assertIn("dirent", notes)
-        self.assertIn("Project NOMAD 1.35.2", notes)
+        self.assertIn("Queue", notes)
+        self.assertIn("Statistics", notes)
+        self.assertIn("Project NOMAD 1.35.3", notes)
+        released_133 = changelog.split("## 1.3.3", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("Models", released_133)
+        self.assertIn("dirent", released_133)
+        self.assertIn("Project NOMAD 1.35.2", released_133)
         released_132 = changelog.split("## 1.3.2", 1)[1].split("\n## ", 1)[0]
         self.assertIn("Qdrant", released_132)
         self.assertIn("Float16", released_132)
@@ -1521,7 +1710,8 @@ class AboutAndLayoutTest(unittest.TestCase):
         previous_notes = changelog.split("## 1.1.4", 1)[1].split("\n## ", 1)[0]
         self.assertIn("Auto", previous_notes)
         self.assertIn("finished embed calls", previous_notes)
-        self.assertLess(changelog.index(f"## {__version__}"), changelog.index("## 1.3.2"))
+        self.assertLess(changelog.index(f"## {__version__}"), changelog.index("## 1.3.3"))
+        self.assertLess(changelog.index("## 1.3.3"), changelog.index("## 1.3.2"))
         self.assertLess(changelog.index("## 1.3.2"), changelog.index("## 1.3.1"))
         self.assertLess(changelog.index("## 1.3.1"), changelog.index("## 1.3.0"))
         self.assertLess(changelog.index("## 1.3.0"), changelog.index("## 1.2.1"))

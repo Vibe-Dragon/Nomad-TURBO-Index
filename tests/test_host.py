@@ -17,7 +17,9 @@ from nomad_turbo.host import (
     device_for_mount,
     disk_caption,
     disk_series,
+    disk_io_ms,
     disk_sectors,
+    qdrant_storage_source,
     gpu_caption,
     io_megabytes,
     measure_disks,
@@ -119,6 +121,18 @@ class HostReadingTest(unittest.TestCase):
         )
         stats = " 9 0 md0 1 0 100 0 1 0 400 0\n 259 2 nvme0n1p2 1 0 8 0 1 0 16 0\n"
         self.assertEqual(disk_sectors(stats, "md0"), (100, 400))
+        self.assertIsNone(disk_io_ms(stats, "md0"))
+        timed = " 259 2 nvme0n1p2 1 0 8 0 1 0 16 0 0 500 0\n"
+        self.assertEqual(disk_io_ms(timed, "nvme0n1p2"), 500)
+        self.assertEqual(disk_io_ms(timed, "259:2"), 500)
+        self.assertEqual(
+            qdrant_storage_source(
+                '[{"Mounts":[{"Destination":"/qdrant/storage","Source":"/data/qdrant"}]}]'
+            ),
+            "/data/qdrant",
+        )
+        self.assertIsNone(qdrant_storage_source(""))
+        self.assertIsNone(qdrant_storage_source("not json"))
         self.assertIsNone(io_megabytes(None, (100, 400), 1))
         read, write = io_megabytes((100, 400), (100 + 2000, 400 + 1000), 1)
         self.assertAlmostEqual(read, 2000 * 512 / 1_000_000)

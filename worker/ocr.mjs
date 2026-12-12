@@ -16,19 +16,29 @@
 // set, sends the drawn page to the GPU reader. Two failures use Tesseract.
 // pdf2pic draws a page at 768x512 unless it is told the size, so the reader
 // used to ask GraphicsMagick for that size and then draw the page. That read
-// every page twice. The size now comes from the PDF page box, and GraphicsMagick
-// draws each page once from the page box. Low is 200 dpi with a 4000 px cap.
-// Medium is 300 dpi and 8000 px. High is 400 dpi and 12000 px. Only Low still
-// shrinks the width to 2000. sharp then does grayscale, normalize, and sharpen.
+// every page twice. The size now comes from the PDF page box. A page that
+// fits the long-side cap is drawn by GraphicsMagick at the quality dpi.
+// A larger page is drawn by Poppler at the size that already fits the cap.
+// GraphicsMagick's resize runs after Ghostscript, so it never lowered the
+// dpi Ghostscript used. On a large vector sheet that display list still
+// fills a temporary file at the capped dpi. Low is 200 dpi with a 4000 px
+// cap. Medium is 300 dpi and 8000 px. High is 400 dpi and 12000 px. Only
+// Low still shrinks the width to 2000. A GraphicsMagick draw has the same
+// 120 second limit as Poppler. Ghostscript 10.00, the copy in this image,
+// can sit at full CPU on a small page and never write it. That page is
+// then drawn with Poppler. A draw that still does not finish is tried once
+// more at half that size, then that page is left out. sharp then does
+// grayscale, normalize, and sharpen.
 // A picture uses the same quality. A picture that is not English is read
 // once and then left out. The traineddata file is the same one tesseract.js
 // loads for that call. Do not download another at run time.
 import { createRequire } from "node:module";
+import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { availableParallelism, setPriority, tmpdir } from "node:os";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const require = createRequire("/app/package.json");
 const sharp = require("sharp");
@@ -549,38 +559,310 @@ export function rasterPixels(pointsW, pointsH, profile = activeProfile) {
   );
 }
 
-// One GraphicsMagick convert. Density is an input option, so the page is
-// rastered at 200 dpi. An exact size scales that draw down; it does not
-// open the page a second time.
-function renderPage(pdfPath, page, pixels) {
+// Integer dpi that produces rasterPixels. Flooring keeps the long side inside
+// the cap. Poppler is asked for that long side. GraphicsMagick's resize runs
+// after Ghostscript and cannot do this.
+export function drawDpi(pointsW, pointsH, profile = activeProfile) {
+  const wPt = Number(pointsW) > 0 ? Number(pointsW) : 612;
+  const hPt = Number(pointsH) > 0 ? Number(pointsH) : 792;
+  const pixels = rasterPixels(wPt, hPt, profile);
+  const dpiLimit = Math.min(profile.dpi, (pixels.width * 72) / wPt, (pixels.height * 72) / hPt);
+  return {
+    dpi: Math.max(1, Math.floor(dpiLimit + 1e-6)),
+    width: pixels.width,
+    height: pixels.height,
+  };
+}
+
+const DRAW_TIMEOUT_MS = 120_000;
+const REDRAW_TIMEOUT_MS = 60_000;
+
+function pageOverCap(box, profile) {
+  if (!box) return false;
+  const width = (Number(box.width) || 0) * profile.dpi / 72;
+  const height = (Number(box.height) || 0) * profile.dpi / 72;
+  return width > profile.cap + 0.5 || height > profile.cap + 0.5;
+}
+
+// The extract container bind-mounts this file only, and the NOMAD image
+// already has gcc plus libpoppler-glib. The helper is compiled on the first
+// oversized page of a read. A page that fits the cap never builds it.
+const POPPLER_PAGE_C = String.raw`/* Draw one PDF page to a PNG with Poppler.
+   Ghostscript builds a display list for a cairo/Inkscape page and spills it
+   to a temporary file even after the dpi is lowered. Poppler paints the
+   page. The long side is in pixels. The page number is 1-based. */
+#include <cairo.h>
+#include <poppler.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static int fail(const char *msg) {
+  fprintf(stderr, "%s\n", msg);
+  return 1;
+}
+
+int main(int argc, char **argv) {
+  GError *err = NULL;
+  gchar *uri = NULL;
+  PopplerDocument *doc = NULL;
+  PopplerPage *page = NULL;
+  cairo_surface_t *surface = NULL;
+  cairo_t *cr = NULL;
+  double pw = 0;
+  double ph = 0;
+  double scale = 0;
+  int page_no = 0;
+  int long_side = 0;
+  int n = 0;
+  int w = 0;
+  int h = 0;
+  cairo_status_t status = CAIRO_STATUS_SUCCESS;
+
+  if (argc != 5) {
+    return fail("usage: page pdf page longside outfile");
+  }
+  page_no = atoi(argv[2]);
+  long_side = atoi(argv[3]);
+  if (page_no < 1 || long_side < 1) {
+    return fail("bad page or size");
+  }
+  uri = g_filename_to_uri(argv[1], NULL, &err);
+  if (!uri) {
+    fprintf(stderr, "%s\n", err && err->message ? err->message : "uri");
+    return 1;
+  }
+  doc = poppler_document_new_from_file(uri, NULL, &err);
+  g_free(uri);
+  if (!doc) {
+    fprintf(stderr, "%s\n", err && err->message ? err->message : "open");
+    return 1;
+  }
+  n = poppler_document_get_n_pages(doc);
+  if (page_no > n) {
+    fprintf(stderr, "page %d of %d\n", page_no, n);
+    g_object_unref(doc);
+    return 1;
+  }
+  page = poppler_document_get_page(doc, page_no - 1);
+  poppler_page_get_size(page, &pw, &ph);
+  if (pw < 1 || ph < 1) {
+    g_object_unref(page);
+    g_object_unref(doc);
+    return fail("empty page");
+  }
+  scale = (double)long_side / (pw > ph ? pw : ph);
+  w = (int)(pw * scale + 0.5);
+  h = (int)(ph * scale + 0.5);
+  if (w < 1) w = 1;
+  if (h < 1) h = 1;
+  surface = cairo_image_surface_create(CAIRO_FORMAT_RGB24, w, h);
+  status = cairo_surface_status(surface);
+  if (status != CAIRO_STATUS_SUCCESS) {
+    fprintf(stderr, "surface %s\n", cairo_status_to_string(status));
+    cairo_surface_destroy(surface);
+    g_object_unref(page);
+    g_object_unref(doc);
+    return 1;
+  }
+  cr = cairo_create(surface);
+  cairo_set_source_rgb(cr, 1, 1, 1);
+  cairo_paint(cr);
+  cairo_scale(cr, scale, scale);
+  poppler_page_render(page, cr);
+  status = cairo_status(cr);
+  cairo_destroy(cr);
+  if (status != CAIRO_STATUS_SUCCESS) {
+    fprintf(stderr, "draw %s\n", cairo_status_to_string(status));
+    cairo_surface_destroy(surface);
+    g_object_unref(page);
+    g_object_unref(doc);
+    return 1;
+  }
+  status = cairo_surface_write_to_png(surface, argv[4]);
+  cairo_surface_destroy(surface);
+  g_object_unref(page);
+  g_object_unref(doc);
+  if (status != CAIRO_STATUS_SUCCESS) {
+    fprintf(stderr, "png %s\n", cairo_status_to_string(status));
+    return 1;
+  }
+  return 0;
+}
+`;
+
+function runCommand(cmd, args, timeoutMs) {
   return new Promise((resolve, reject) => {
-    const chunks = [];
-    let command = gm(`${pdfPath}[${page - 1}]`).density(activeProfile.dpi, activeProfile.dpi).units("PixelsPerInch");
-    if (pixels) {
-      command = command.resize(pixels.width, pixels.height, "!");
-    }
-    command.quality(50).compress("jpeg").stream("png", (err, stdout, stderr) => {
-      if (err) {
-        reject(err);
-        return;
-      }
-      const errors = [];
-      if (stderr) {
-        stderr.on("data", (chunk) => errors.push(chunk));
-      }
-      stdout.on("data", (chunk) => chunks.push(chunk));
-      stdout.on("error", reject);
-      stdout.on("end", () => {
-        const buffer = Buffer.concat(chunks);
-        if (!buffer.length) {
-          const detail = Buffer.concat(errors).toString("utf8").trim();
-          reject(new Error(detail || `pdf page ${page} had no image`));
-          return;
+    const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"], detached: true });
+    const out = [];
+    const errors = [];
+    let settled = false;
+    const timer = setTimeout(() => {
+      stop();
+      finish(new Error(`${cmd} exceeded ${Math.round(timeoutMs / 1000)}s`));
+    }, timeoutMs);
+    function stop() {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // The command already exited.
         }
-        resolve(buffer);
+      }
+    }
+    function finish(err, value) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(value);
+    }
+    child.stdout.on("data", (chunk) => {
+      if (out.length < 20) out.push(chunk);
+    });
+    child.stderr.on("data", (chunk) => {
+      if (errors.length < 20) errors.push(chunk);
+    });
+    child.on("error", finish);
+    child.on("close", (code) => {
+      finish(null, {
+        code,
+        stdout: Buffer.concat(out).toString("utf8"),
+        stderr: Buffer.concat(errors).toString("utf8"),
       });
     });
   });
+}
+
+let popplerBinPromise = null;
+
+function ensurePoppler() {
+  if (!popplerBinPromise) {
+    popplerBinPromise = buildPoppler();
+  }
+  return popplerBinPromise;
+}
+
+async function buildPoppler() {
+  const dir = mkdtempSync(join(tmpdir(), "nomad-ocr-poppler-"));
+  const source = join(dir, "page.c");
+  const bin = join(dir, "page");
+  writeFileSync(source, POPPLER_PAGE_C);
+  const cflags = await runCommand("pkg-config", ["--cflags", "poppler-glib", "cairo"], 10_000);
+  const libs = await runCommand("pkg-config", ["--libs", "poppler-glib", "cairo"], 10_000);
+  if (cflags.code !== 0 || libs.code !== 0) {
+    const detail = `${cflags.stderr || ""} ${libs.stderr || ""}`.trim();
+    throw new Error(detail.slice(0, 400) || "pkg-config poppler-glib failed");
+  }
+  const compiled = await runCommand("gcc", [
+    "-O2",
+    ...cflags.stdout.trim().split(/\s+/).filter(Boolean),
+    "-o",
+    bin,
+    source,
+    ...libs.stdout.trim().split(/\s+/).filter(Boolean),
+  ], 30_000);
+  if (compiled.code !== 0) {
+    throw new Error((compiled.stderr || "could not build the Poppler page draw").trim().slice(0, 500));
+  }
+  return bin;
+}
+
+function drawWithPoppler(bin, pdfPath, page, longSide, timeoutMs) {
+  const dir = mkdtempSync(join(tmpdir(), "nomad-ocr-"));
+  const out = join(dir, "page.png");
+  return runCommand(bin, [pdfPath, String(page), String(longSide), out], timeoutMs).then((drawn) => {
+    let buffer = Buffer.alloc(0);
+    try {
+      buffer = readFileSync(out);
+    } catch {
+      buffer = Buffer.alloc(0);
+    }
+    rmSync(dir, { recursive: true, force: true });
+    if (drawn.code === 0 && buffer.length) {
+      return buffer;
+    }
+    const detail = drawn.stderr.trim().slice(0, 500);
+    throw new Error(detail || `pdf draw exited ${drawn.code}`);
+  }, (err) => {
+    rmSync(dir, { recursive: true, force: true });
+    throw err;
+  });
+}
+
+// A page that already fits the cap keeps the GraphicsMagick draw. The gm
+// module's stream has no deadline, and the child has to die with its
+// Ghostscript, so this runs the same convert and kills the process group.
+function renderWithGm(pdfPath, page, pixels) {
+  const dir = mkdtempSync(join(tmpdir(), "nomad-ocr-gm-"));
+  const out = join(dir, "page.png");
+  const dpi = String(activeProfile.dpi);
+  const args = [
+    "convert",
+    "-density",
+    `${dpi}x${dpi}`,
+    "-quality",
+    "50",
+    `${pdfPath}[${page - 1}]`,
+    "-units",
+    "PixelsPerInch",
+  ];
+  if (pixels) {
+    args.push("-resize", `${pixels.width}x${pixels.height}!`);
+  }
+  args.push("-compress", "jpeg", out);
+  return runCommand("gm", args, DRAW_TIMEOUT_MS).then((drawn) => {
+    let buffer = Buffer.alloc(0);
+    try {
+      buffer = readFileSync(out);
+    } catch {
+      buffer = Buffer.alloc(0);
+    }
+    rmSync(dir, { recursive: true, force: true });
+    if (drawn.code === 0 && buffer.length) {
+      return buffer;
+    }
+    const detail = drawn.stderr.trim().slice(0, 500);
+    throw new Error(detail || `pdf page ${page} had no image`);
+  }, (err) => {
+    rmSync(dir, { recursive: true, force: true });
+    throw err;
+  });
+}
+
+// Poppler paints the page. A draw that does not finish is tried once smaller.
+function drawFitted(pdfPath, page, box) {
+  const draw = drawDpi(box.width, box.height, activeProfile);
+  const longSide = Math.max(draw.width, draw.height);
+  return ensurePoppler().then((bin) => drawWithPoppler(bin, pdfPath, page, longSide, DRAW_TIMEOUT_MS).catch((err) => {
+    const coarse = Math.max(800, Math.floor(longSide / 2));
+    const detail = err && err.message ? err.message : err;
+    console.error(`ocr page ${page} draw retry at ${coarse} px: ${detail}`);
+    return drawWithPoppler(bin, pdfPath, page, coarse, REDRAW_TIMEOUT_MS);
+  }));
+}
+
+async function renderPage(pdfPath, page, box) {
+  if (!pageOverCap(box, activeProfile)) {
+    const pixels = box ? rasterPixels(box.width, box.height, activeProfile) : null;
+    try {
+      return await renderWithGm(pdfPath, page, pixels);
+    } catch (err) {
+      const detail = err && err.message ? err.message : err;
+      console.error(`ocr page ${page} GraphicsMagick gave up: ${detail}`);
+      if (!box) {
+        throw err;
+      }
+      console.error(`ocr page ${page} drawn with Poppler`);
+      return drawFitted(pdfPath, page, box);
+    }
+  }
+  const draw = drawDpi(box.width, box.height, activeProfile);
+  console.error(
+    `ocr page ${page} drawn with Poppler at ${draw.dpi} dpi so the long side stays within ${activeProfile.cap} px`,
+  );
+  return drawFitted(pdfPath, page, box);
 }
 
 // Function words only. Nothing is downloaded to recognize a language.
@@ -643,6 +925,52 @@ export function englishProse(text) {
     return false;
   }
   return null;
+}
+
+// words.txt sits beside this script. The container mounts the same file at
+// /app/words.txt. A missing file leaves the prose check in charge.
+let englishDictionary = null;
+
+export function loadEnglishDictionary() {
+  if (englishDictionary) {
+    return englishDictionary;
+  }
+  englishDictionary = new Set();
+  const path = join(dirname(fileURLToPath(import.meta.url)), "words.txt");
+  try {
+    const text = readFileSync(path, "utf8");
+    for (const line of text.split("\n")) {
+      const word = line.trim().toLowerCase();
+      if (word) {
+        englishDictionary.add(word);
+      }
+    }
+  } catch {
+    // The prose check still runs.
+  }
+  return englishDictionary;
+}
+
+// An empty-layer page can be a plate of English part names surrounded by
+// other languages. englishProse calls that foreign. Five distinct dictionary
+// words of five letters or more keep the page. The French, German, and
+// Spanish prose samples stay under that count and are still rejected.
+export function keepDrawnText(text) {
+  if (englishProse(text) !== false) {
+    return true;
+  }
+  const words = loadEnglishDictionary();
+  const tokens = String(text || "").toLowerCase().match(/[a-z]+/g) || [];
+  const seen = new Set();
+  for (const token of tokens) {
+    if (token.length >= 5 && words.has(token)) {
+      seen.add(token);
+      if (seen.size >= 5) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 // keep is the pages to read. sample means the text layer was too thin to
@@ -771,15 +1099,22 @@ export async function readPdf(buffer, profile = activeProfile) {
               return { page, layer, ocr: "", drawn: false };
             }
             const box = doc.sizes.get(page);
-            // The page box is in points. Drawing at that pixel size is the only
-            // GraphicsMagick read. A page with no box is drawn at the quality's
-            // dpi and scaled down afterwards, still once.
-            const pixels = box ? rasterPixels(box.width, box.height, profile) : null;
-            let rendered = await renderPage(pdfPath, page, pixels);
+            // The page box is in points. A page inside the cap is one
+            // GraphicsMagick draw. A larger page is drawn by Poppler at the
+            // size that fits the cap. A page with no box is drawn at the
+            // quality dpi and scaled down afterwards, still once.
+            let rendered;
+            try {
+              rendered = await renderPage(pdfPath, page, box || null);
+            } catch (err) {
+              console.error(`ocr page failed ${page}: ${err && err.message ? err.message : err}`);
+              done += 1;
+              return { page, layer, ocr: "", drawn: false };
+            }
             let meta = await sharp(rendered).metadata();
             let width = meta && meta.width ? meta.width : 0;
             let height = meta && meta.height ? meta.height : 0;
-            if (!pixels && (width > profile.cap || height > profile.cap)) {
+            if (width > profile.cap || height > profile.cap) {
               const fitted = capPixels(width, height, profile.cap);
               rendered = await sharp(rendered)
                 .resize({ width: fitted.width, height: fitted.height, fit: "fill" })
@@ -818,7 +1153,7 @@ export async function readPdf(buffer, profile = activeProfile) {
       const first = await drawListed([choice.keep[0]]);
       const row = first.pages[0] || {};
       const sampleText = [row.layer, row.ocr].filter(Boolean).join("\n");
-      if (englishProse(sampleText) === false) {
+      if (!keepDrawnText(sampleText)) {
         console.error("ocr skip, text is not english");
         return { pages: [], drew: false, skip: "language" };
       }
@@ -912,6 +1247,22 @@ function testRaster() {
   const missing = rasterPixels(0, 0, low);
   if (missing.width !== 1700 || missing.height !== 2200) {
     throw new Error(`default page ${missing.width}x${missing.height}`);
+  }
+  const high = qualityProfile("high");
+  const letterHigh = drawDpi(612, 792, high);
+  if (letterHigh.dpi !== 400 || letterHigh.width !== 3400 || letterHigh.height !== 4400) {
+    throw new Error(`high letter draw ${letterHigh.dpi} ${letterHigh.width}x${letterHigh.height}`);
+  }
+  // 48 by 24 inches. At 400 dpi the long side is 19200, past the 12000 cap.
+  const sheet = drawDpi(3456, 1728, high);
+  const sheetLong = Math.max(3456, 1728) * sheet.dpi / 72;
+  if (sheet.dpi !== 250 || sheetLong > high.cap) {
+    throw new Error(`sheet draw ${sheet.dpi} dpi, long side ${sheetLong}`);
+  }
+  const wideDraw = drawDpi(1600, 400, low);
+  const wideLong = Math.max(1600, 400) * wideDraw.dpi / 72;
+  if (wideDraw.dpi !== 180 || wideLong > low.cap) {
+    throw new Error(`wide draw ${wideDraw.dpi} dpi, long side ${wideLong}`);
   }
 }
 
@@ -1113,6 +1464,25 @@ function testLanguage() {
   if (englishProse("C6H12O6 NaCl H2O") !== null) {
     throw new Error(`formula ${englishProse("C6H12O6 NaCl H2O")}`);
   }
+  const labels = "BARREL FRONT SIGHT SLIDE FOLLOWER TRIGGER GUARD HAMMER MAGAZINE CATCH und der die das le la les des une est dans pour";
+  if (englishProse(labels) !== false) {
+    throw new Error(`label plate looked ${englishProse(labels)} before the dictionary keep`);
+  }
+  if (!keepDrawnText(labels)) {
+    throw new Error("english labels on an empty-layer page should be kept");
+  }
+  if (keepDrawnText(french) !== false) {
+    throw new Error("french prose should still be skipped");
+  }
+  if (keepDrawnText(german) !== false) {
+    throw new Error("german prose should still be skipped");
+  }
+  if (keepDrawnText(spanish) !== false) {
+    throw new Error("spanish prose should still be skipped");
+  }
+  if (loadEnglishDictionary().size < 1000) {
+    throw new Error("english dictionary was not loaded");
+  }
 }
 
 async function main() {
@@ -1143,6 +1513,14 @@ async function main() {
       const text = joinedText(await readPdf(readFileSync(pdf), qualityProfile("low")));
       if (!/HELLO/i.test(text)) {
         throw new Error(`pdf read ${JSON.stringify(text)}`);
+      }
+      // hello.pdf is 1600x400 pt, so an 800 px long side is 800x200.
+      const probe = await drawWithPoppler(await ensurePoppler(), pdf, 1, 800, 30_000);
+      const meta = await sharp(probe).metadata();
+      const width = meta && meta.width ? meta.width : 0;
+      const height = meta && meta.height ? meta.height : 0;
+      if (width !== 800 || height !== 200) {
+        throw new Error(`poppler page ${width}x${height}`);
       }
     }
     console.error("self-test ok");

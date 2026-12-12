@@ -52,6 +52,7 @@ PAGE_TIPS = (
     "col_eta",
     "order",
     "queue",
+    "statistics",
     "measure",
     "then_index",
     "ocr_quality",

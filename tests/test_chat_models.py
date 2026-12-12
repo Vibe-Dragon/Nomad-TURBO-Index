@@ -31,7 +31,10 @@ from nomad_turbo.chat_models import (
     file_preview,
     forked_reason,
     format_sampler,
+    blob_dest,
+    create_payload,
     gguf_modelfile,
+    modelfile_overrides,
     http_request,
     incoming_paths,
     menu_pieces,
@@ -141,9 +144,12 @@ class CatalogTest(unittest.TestCase):
             [BENCHMARK_MODEL, "qwen2.5:3b", "huihui_ai/qwen3.5-abliterated:2b"],
         )
         self.assertEqual(labels["bonsai-2.5:27b"], "[Smartest / slower / photos] Bonsai 2.5 27B")
+        self.assertEqual(labels["bonsai-2.5-uncensored:27b"], "[Uncensored] Bonsai 2.5 27B")
+        self.assertNotIn("photos", labels["bonsai-2.5-uncensored:27b"])
         self.assertEqual(labels["eriktonon/bonsai-2-uncensored:27b"], "[Uncensored] Bonsai 2 27B")
         self.assertEqual(ranks["bonsai-2.5:27b"], 7)
-        self.assertEqual(ranks["eriktonon/bonsai-2-uncensored:27b"], 8)
+        self.assertEqual(ranks["bonsai-2.5-uncensored:27b"], 8)
+        self.assertEqual(ranks["eriktonon/bonsai-2-uncensored:27b"], 9)
         self.assertEqual(think, {})
         self.assertEqual(visible_menu(catalog, INSTALLED), VISIBLE)
         self.assertNotIn("nomic-embed-text:v1.5", visible_menu(catalog, INSTALLED))
@@ -414,8 +420,21 @@ class GuardTest(unittest.TestCase):
             "Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf",
         ):
             self.assertIsNotNone(forked_reason(name))
-        with self.assertRaises(ValueError):
+        with self.assertRaises(ValueError) as both:
             plan_install(tag="llama3.1:8b", gguf="/tmp/a.gguf", mmproj="", name="a:1b", confirm=True, installed=[])
+        self.assertIn("Clear the library tag", str(both.exception))
+        typed = plan_install(tag="/tmp/weights.gguf", gguf="", mmproj="", name="a:1b", confirm=True, installed=[])
+        self.assertEqual(typed["kind"], "gguf")
+        self.assertEqual(typed["gguf"], "/tmp/weights.gguf")
+        same = plan_install(
+            tag="/tmp/weights.gguf",
+            gguf="/tmp/weights.gguf",
+            mmproj="",
+            name="a:1b",
+            confirm=True,
+            installed=[],
+        )
+        self.assertEqual(same["gguf"], "/tmp/weights.gguf")
         with self.assertRaises(ValueError):
             plan_install(tag="", gguf="/tmp/a.gguf", mmproj="", name="taken:1b", confirm=True, installed=["taken:1b"])
         with self.assertRaises(ValueError):
@@ -448,6 +467,24 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(commands[1][:3], ["sudo", "-n", "cp"])
         self.assertNotIn("|", " ".join(commands[1]))
         self.assertIn("FROM /root/.ollama/incoming/bonsai-2.5_27b/a.gguf", gguf_modelfile(container + "/a.gguf"))
+        overrides = modelfile_overrides(MODELFILE)
+        self.assertEqual(overrides["renderer"], "qwen3.8")
+        self.assertEqual(overrides["parser"], "qwen3.5")
+        self.assertEqual(overrides["parameters"]["min_p"], 0)
+        self.assertEqual(overrides["parameters"]["top_p"], 0.95)
+        saved = create_payload("bonsai-2.5:27b", MODELFILE)
+        self.assertEqual(saved["from"], "bonsai-2.5:27b")
+        self.assertNotIn("modelfile", saved)
+        self.assertEqual(saved["parameters"]["temperature"], 1)
+        created = create_payload(
+            "bonsai-2.5-uncensored:27b",
+            files={"model.gguf": "sha256:abc", "mmproj.gguf": "sha256:def"},
+            renderer="qwen3.8",
+            parser="qwen3.5",
+        )
+        self.assertEqual(created["files"]["mmproj.gguf"], "sha256:def")
+        self.assertEqual(created["renderer"], "qwen3.8")
+        self.assertEqual(blob_dest("/opt/project-nomad/ollama/models", "abc").name, "sha256-abc")
         self.assertIsNone(space_error(50, 40))
         self.assertIsNotNone(space_error(10, bytes_needed([8])))
 

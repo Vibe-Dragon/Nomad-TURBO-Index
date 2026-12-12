@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.3.4
+
+### Moderate
+
+- **Queue** sits after Models. The header button is gone. The left side is files waiting to be embedded and the right side is files waiting for OCR. Drag a waiting file to change what comes next. The file already in progress stays put. A saved queue, Index now, and the 200-file cap stay as they are. Reopen Turbo once so the open window shows the page.
+- **Statistics** is on the header, to the left of the version. The window shows library counts, file types, the fastest and slowest recorded speeds, inner documents, and one reading of the knowledge-base collection. The vector size is an estimate from the point count and the vector width. Refresh reads those facts again. Reopen Turbo once so the open window shows the button.
+
+### Minor
+
+- Stop during a ZIM document read kills the OCR process. It used to close the process output first, and that close waited until the file finished, so the OCR kept running. The next Start loads this. A Stop that is already stuck still needs that reader removed once.
+- While nothing is embedding, OCR uses the worker number from Settings. A long ZIM embed still uses fewer workers, and only while that embed is running. Qdrant can still take workers back while it is writing, and the reader still leaves cores other programs are using. The next Start loads this.
+- A PDF page larger than the pixel cap is drawn with Poppler at the size that fits that cap. The old draw asked Ghostscript for the full quality dpi and scaled the bitmap afterwards. On a large vector sheet Ghostscript still fills a temporary file at the capped dpi, because that resize never reaches it. A page that still does not finish is drawn once more, smaller, and then left out. The next PDF loads this. A read already open keeps the draw it started with.
+- Checked against Project NOMAD 1.35.3, the image `ghcr.io/crosstalk-solutions/project-nomad:v1.35.3`. Stock search, the Manual handoff, the ZIM dirent seek, and the chrome list match that image. The About page names that release.
+
 ## 1.3.3
 
 ### Moderate

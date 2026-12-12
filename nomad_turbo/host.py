@@ -7,6 +7,7 @@ A missing temperature or a missing GPU stays blank. It is not drawn as zero.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import subprocess
@@ -258,11 +259,8 @@ def storage_disks(storage: str, mountinfo: str) -> list[tuple[str, str, str]]:
     return rows + others
 
 
-def disk_sectors(text: str, name: str) -> tuple[int, int] | None:
-    """Read and write sectors for one device in /proc/diskstats.
-
-    name is the diskstats device name, or major:minor from mountinfo.
-    """
+def _diskstat_parts(text: str, name: str) -> list[str] | None:
+    """One /proc/diskstats row. name is the device, or major:minor."""
     major = minor = None
     if ":" in name:
         left, right = name.split(":", 1)
@@ -274,11 +272,63 @@ def disk_sectors(text: str, name: str) -> tuple[int, int] | None:
             continue
         if parts[2] != name and not (major is not None and parts[0] == major and parts[1] == minor):
             continue
-        try:
-            return int(parts[5]), int(parts[9])
-        except ValueError:
-            return None
+        return parts
     return None
+
+
+def disk_sectors(text: str, name: str) -> tuple[int, int] | None:
+    """Read and write sectors for one device in /proc/diskstats.
+
+    name is the diskstats device name, or major:minor from mountinfo.
+    """
+    parts = _diskstat_parts(text, name)
+    if parts is None:
+        return None
+    try:
+        return int(parts[5]), int(parts[9])
+    except ValueError:
+        return None
+
+
+def disk_io_ms(text: str, name: str) -> int | None:
+    """Milliseconds this device spent doing IO. Field 12 of /proc/diskstats.
+
+    A short row has no IO-time field. name matches disk_sectors.
+    """
+    parts = _diskstat_parts(text, name)
+    if parts is None or len(parts) < 13:
+        return None
+    try:
+        return int(parts[12])
+    except ValueError:
+        return None
+
+
+def qdrant_storage_source(inspect_text: str) -> str | None:
+    """Host path of the Qdrant storage mount. None when inspect has no such mount."""
+    text = (inspect_text or "").strip()
+    if not text:
+        return None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    info = data[0] if isinstance(data, list) and data else data
+    if not isinstance(info, dict):
+        return None
+    fallback = ""
+    for mount in info.get("Mounts") or []:
+        if not isinstance(mount, dict):
+            continue
+        dest = str(mount.get("Destination") or "").rstrip("/")
+        source = str(mount.get("Source") or "")
+        if not source or not dest:
+            continue
+        if dest.endswith("/storage"):
+            return source
+        if not fallback and "qdrant" in dest:
+            fallback = source
+    return fallback or None
 
 
 def io_megabytes(

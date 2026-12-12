@@ -72,6 +72,8 @@ class Install:
     host_y: int | None = None
     host_width: int = 0
     host_height: int = 0
+    # Show each page's shared tips as text on the page. Off leaves hover tips only.
+    show_explanations: bool = False
     # Main window. None leaves the place to the window manager. 0 size uses 1180 by 820.
     window_x: int | None = None
     window_y: int | None = None
@@ -297,6 +299,7 @@ def load_install() -> Install:
         "boost_percent",
         "embed_chunks",
         "host_open",
+        "show_explanations",
         "host_x",
         "host_y",
         "host_width",
