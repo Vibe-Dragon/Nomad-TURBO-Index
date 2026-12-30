@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.4.0
+
+### Major
+
+- Indexing keeps the embed server fed. Pages are prepared ahead, duplicate checks are faster, and a few short calls stay on the server. Very large batches no longer slow newer embed servers. The server runs up to 16 chunks side by side, and Turbo measures once how many chunks of each length it handles best. Stored text and vectors are unchanged. The next Start loads this.
+
+### Moderate
+
+- **Models** has a **Library search with a remote AI server** switch. It works with any remote AI server NOMAD can use, such as LM Studio, llama.cpp, vLLM, or another Ollama. On, chat stays on that server and library search uses the local embedding model. Turbo starts a small router container, `nomad-turbo-search`, runs a test search, and restarts NOMAD. The router keeps running after Turbo closes and after a reboot. It also tells NOMAD which models read images when the server reports that. Off puts the original address back. `nomad-turbo remote-search on|off|status` does the same from a terminal. Turbo can now open while NOMAD has its local Ollama stopped for a remote server. Reopen Turbo once so the open window shows the switch.
+- Turbo shares the GPU. It slows down while another program, such as a chat model, is computing on the same card and speeds back up when that program is quiet. A failed embed server, or one on a nearly full card, comes back in a smaller shape. The next Start loads this.
+- **Auto** compares a nearby batch size with the current one on the same content, moves either way only for a clear gain, and rests after it settles. The next Start loads this. Reopen Turbo once to see the new tips.
+- **Models** opens Change order for the whole list. Drag a row to move it. The number box is gone. A weight install can add several GGUF files, such as the pieces of a split model or an extra table, and the projector stays its own file. Reopen Turbo once so the open window shows this.
+
+### Minor
+
+- Opening Turbo while the embed queue is still paused shows a progress window. It counts the file records being put back, and a second click raises that same window. The indexing window opens when that finishes. Closing the progress window does not stop it. Close the window and click the desktop icon once so the next open uses this.
+- Opening Turbo rewrites the chat menu only when the local model dropdown needs that change. A page that already matches is left alone. When NOMAD is using a remote AI API, the chat page is left as it is and the open does not log a menu error. Reopen Turbo once so the open window uses this.
+- **Stay on** starts a session when the window opens and keeps it watching, even when the queue is empty. **Stop** still ends that session. Opening the window again starts a new one. Reopen Turbo once so the open window uses this.
+- Checked against Project NOMAD 1.37.0, the image `ghcr.io/crosstalk-solutions/project-nomad:v1.37.0`. Stock search, the Manual handoff, the ZIM dirent seek, the chrome list, and the ZIM chunk hash match that image. The About page names that release. New points carry `text_hash`. The chat menu patch matches the 1.37.0 dropdown, and the context reader matches the remote-backend window. The next Start loads the hash and the indexes. Reopen Turbo once so the open window uses the menu and context readers.
+
 ## 1.3.4
 
 ### Moderate

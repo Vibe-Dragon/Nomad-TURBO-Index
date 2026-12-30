@@ -31,7 +31,7 @@ def applications_dir() -> Path:
 def desktop_text(icon: Path, command: str) -> str:
     """Launcher text. StartupWMClass matches the window so the taskbar can show the icon."""
     name = "Nomad TURBO Index"
-    comment = "Open the indexing window. This icon does not start or stop indexing."
+    comment = "Open the indexing window. Stay on starts a session. This icon does not stop indexing."
     return (
         "\n".join(
             [

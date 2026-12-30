@@ -112,9 +112,10 @@ def set_policy(install: Install, policy: str) -> None:
 
 
 # The Models page reads the cap. It writes the tasks model, and the assistant's
-# last model only after the selected model was deleted.
+# last model only after the selected model was deleted. The remote AI address
+# changes only through the library search switch (remote_search.py).
 _KV_READ = re.compile(r"^[A-Za-z0-9._]+$")
-_KV_WRITE = frozenset({"ai.tasksModel", "chat.lastModel"})
+_KV_WRITE = frozenset({"ai.tasksModel", "chat.lastModel", "ai.remoteOllamaUrl"})
 
 
 def kv_read_statement(key: str) -> str:
@@ -310,6 +311,10 @@ def mark_pending(install: Install, file_path: str, chunks: int) -> None:
 
 def _request(url: str, payload: dict | None = None, timeout: int = 60, method: str | None = None) -> dict:
     data = None if payload is None else json.dumps(payload).encode()
+    return _send(url, data, timeout, method)
+
+
+def _send(url: str, data: bytes | None, timeout: int = 60, method: str | None = None) -> dict:
     verb = method or ("POST" if data is not None else "GET")
     request = urllib.request.Request(
         url,
@@ -632,9 +637,10 @@ def collection_ready(install: Install) -> None:
 
     The contract is install.collection (nomad_knowledge_base by default),
     install.dimension (768), and cosine distance. Keyword indexes on source,
-    content_type, and collection match what NOMAD search expects. Turbo does
+    content_type, collection, and text_hash, plus the bool index on active,
+    match what NOMAD search and the stock ZIM dedupe expect. Turbo does
     not switch the distance or the dimension. A collection that is already
-    there is not recreated. Missing keyword indexes are created anyway,
+    there is not recreated. Missing indexes are created anyway,
     because a filtered point count is wrong without them.
     """
     base = install.qdrant_url.rstrip("/")
@@ -672,11 +678,17 @@ def _ensure_keyword_indexes(install: Install) -> None:
     """
     base = install.qdrant_url.rstrip("/")
     name = install.collection
-    for field in ("source", "content_type", "collection"):
+    for field, schema in (
+        ("source", "keyword"),
+        ("content_type", "keyword"),
+        ("collection", "keyword"),
+        ("text_hash", "keyword"),
+        ("active", "bool"),
+    ):
         try:
             _request(
                 f"{base}/collections/{name}/index",
-                {"field_name": field, "field_schema": "keyword"},
+                {"field_name": field, "field_schema": schema},
                 timeout=120,
                 method="PUT",
             )
@@ -743,9 +755,17 @@ def upsert(install: Install, points: list[dict]) -> None:
                 if stop is not None and stop.is_set():
                     raise RuntimeError("stopped")
                 batch = points[start : start + POINT_BATCH]
+                body = None
+                if hasattr(batch[0].get("vector"), "json_text"):
+                    from nomad_turbo.embed_wire import points_body
+
+                    body = points_body(batch)
                 for attempt in range(3):
                     try:
-                        _request(url, {"points": batch}, timeout=120, method="PUT")
+                        if body is None:
+                            _request(url, {"points": batch}, timeout=120, method="PUT")
+                        else:
+                            _send(url, body, timeout=120, method="PUT")
                         break
                     except StoreError as exc:
                         note_qdrant_fault(str(exc))

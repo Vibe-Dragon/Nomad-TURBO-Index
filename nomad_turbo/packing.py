@@ -128,6 +128,39 @@ def prepare_article(
     return PreparedArticle(article=article, sections=sections, inputs=inputs, section_for_input=owners)
 
 
+def prepared_payloads(prepared: PreparedArticle) -> list[str]:
+    """Stored text of every input, in input order."""
+    return [payload for section in prepared.sections for payload in section.payloads]
+
+
+def drop_payloads(prepared: PreparedArticle, dropped: list[bool]) -> None:
+    """Leave out the inputs marked true. The result matches keep_chunk.
+
+    A section that loses every payload is left out, and the sections after
+    it move up, so point ids are the ones keep_chunk would have given.
+    """
+    if not any(dropped):
+        return
+    sections: list[SectionDraft] = []
+    inputs: list[str] = []
+    owners: list[int] = []
+    index = 0
+    for section in prepared.sections:
+        kept: list[str] = []
+        for payload in section.payloads:
+            if not dropped[index]:
+                kept.append(payload)
+                inputs.append(prepared.inputs[index])
+                owners.append(len(sections))
+            index += 1
+        if kept:
+            section.payloads = kept
+            sections.append(section)
+    prepared.sections = sections
+    prepared.inputs = inputs
+    prepared.section_for_input = owners
+
+
 class ArticleFeed:
     """Hold articles until every chunk has a vector, then emit whole articles.
 

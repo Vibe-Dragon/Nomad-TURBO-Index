@@ -41,7 +41,7 @@ INDEX_WAIT = (
 )
 PARAM_WAIT = (
     "Indexing is running. Context, sampling, and the renderer wait until it stops. "
-    "The menu name, order, thinking default, and job are saved."
+    "The menu name, the order, thinking, and the job can still be saved."
 )
 
 THINK_OFF_PROMPT = "Reply with the single word pong."
@@ -56,18 +56,63 @@ SAMPLER_BOUNDS = {
     "num_ctx": (1, 1048576, True),
 }
 
+# Project NOMAD 1.37.0 renamed the chat bundle locals. The 1.35.3 names stay
+# so an older page, and the saved stock backup, still patch.
 OLD_OPTIONS = (
+    'children:G.map(M=>p.jsxDEV("option",{value:M.name,children:[M.name,M.size>0?` (${sf(M.size)})`:""]},M.name,!0,'
+    '{fileName:"/app/inertia/components/chat/index.tsx",lineNumber:722,columnNumber:23},this))'
+)
+OPTIONS_END = '{fileName:"/app/inertia/components/chat/index.tsx",lineNumber:722,columnNumber:23},this))})()'
+THINK_OLD = "Ke=C.useCallback(M=>M in Se?Se[M]:j,[Se,j])"
+OLD_CLASS = 'id:"model-select",value:b??f,onChange:M=>fi(M.target.value),className:"min-w-0 max-w-44 sm:max-w-none '
+NEW_CLASS = 'id:"model-select",value:b??f,onChange:M=>fi(M.target.value),className:"min-w-0 max-w-96 sm:max-w-none '
+OLD_OPTIONS_1353 = (
     'children:U.map(T=>p.jsxDEV("option",{value:T.name,children:[T.name,T.size>0?` (${tf(T.size)})`:""]},T.name,!0,'
     '{fileName:"/app/inertia/components/chat/index.tsx",lineNumber:684,columnNumber:23},this))'
 )
-OPTIONS_END = '{fileName:"/app/inertia/components/chat/index.tsx",lineNumber:684,columnNumber:23},this))})()'
-THINK_OLD = "Fe=M.useCallback(T=>T in we?we[T]:j,[we,j])"
-OLD_CLASS = 'id:"model-select",value:b??f,onChange:T=>pn(T.target.value),className:"min-w-0 max-w-44 sm:max-w-none '
-NEW_CLASS = 'id:"model-select",value:b??f,onChange:T=>pn(T.target.value),className:"min-w-0 max-w-96 sm:max-w-none '
+OPTIONS_END_1353 = '{fileName:"/app/inertia/components/chat/index.tsx",lineNumber:684,columnNumber:23},this))})()'
+THINK_OLD_1353 = "Fe=M.useCallback(T=>T in we?we[T]:j,[we,j])"
+OLD_CLASS_1353 = 'id:"model-select",value:b??f,onChange:T=>pn(T.target.value),className:"min-w-0 max-w-44 sm:max-w-none '
+NEW_CLASS_1353 = 'id:"model-select",value:b??f,onChange:T=>pn(T.target.value),className:"min-w-0 max-w-96 sm:max-w-none '
 OLD_MODEL_ROW = 'className:"flex items-center gap-2 min-w-0",children:[p.jsxDEV("label",{htmlFor:"model-select"'
 NEW_MODEL_ROW = 'className:"flex items-center gap-2",children:[p.jsxDEV("label",{htmlFor:"model-select"'
 OLD_HEADER = "flex items-center gap-2 sm:gap-4 min-w-0"
 NEW_HEADER = "flex flex-wrap items-center gap-2 sm:gap-4 min-w-0"
+
+_MENU_DIALECTS = (
+    {
+        "options": OLD_OPTIONS,
+        "options_end": OPTIONS_END,
+        "think_old": THINK_OLD,
+        "think_head": "Ke=C.useCallback(M=>{/*",
+        "think_tail": "},[Se,j])",
+        "class_old": OLD_CLASS,
+        "class_new": NEW_CLASS,
+        "models": "G",
+        "item": "M",
+        "size": "sf",
+        "think_fn": "Ke",
+        "react": "C",
+        "think_map": "Se",
+        "think_arg": "M",
+    },
+    {
+        "options": OLD_OPTIONS_1353,
+        "options_end": OPTIONS_END_1353,
+        "think_old": THINK_OLD_1353,
+        "think_head": "Fe=M.useCallback(T=>{/*",
+        "think_tail": "},[we,j])",
+        "class_old": OLD_CLASS_1353,
+        "class_new": NEW_CLASS_1353,
+        "models": "U",
+        "item": "T",
+        "size": "tf",
+        "think_fn": "Fe",
+        "react": "M",
+        "think_map": "we",
+        "think_arg": "T",
+    },
+)
 
 _NAME_RE = re.compile(rf"^[A-Za-z0-9][A-Za-z0-9._:/-]{{0,{NAME_LIMIT - 1}}}$")
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
@@ -473,7 +518,7 @@ def context_advice(
     return {"fit": fit, "used": used, "rungs": rungs, "vram_known": bool(vram_mib)}
 
 
-def context_sentence(advice: dict, model_max: int | None, user_cap: int | None) -> str:
+def context_sentence(advice: dict, model_max: int | None, user_cap: int | None, forced: int | None = None) -> str:
     parts = []
     if model_max:
         parts.append(f"This model can hold {int(model_max)} tokens.")
@@ -495,7 +540,13 @@ def context_sentence(advice: dict, model_max: int | None, user_cap: int | None) 
             parts.append(f"About {amount} tokens fit on the card.")
     else:
         parts.append("Video memory was not read. NOMAD shrinks the context to what the card can hold.")
-    parts.append(f"NOMAD will use {int(advice['used']['context'])}.")
+    if forced:
+        parts.append(f"Chat uses the saved {int(forced)}.")
+        used = int((advice.get("used") or {}).get("context") or 0)
+        if used and used < int(forced):
+            parts.append("The weight file looks too big for that, and the saved number is kept.")
+    else:
+        parts.append(f"NOMAD will use {int(advice['used']['context'])}.")
     return " ".join(parts)
 
 
@@ -741,19 +792,18 @@ def visible_menu(catalog: dict, installed: list[str]) -> list[str]:
 
 
 def page_menu(catalog: dict, installed: list[str]) -> list[str]:
-    """Shown chat models first, by order. Hidden, tasks, and the benchmark follow.
+    """Every model on this page, in the saved order.
 
-    The assistant menu leaves the second group out. This list keeps those models
-    so the page can still open them, under the models people can choose.
+    The assistant menu leaves out hidden models, the tasks helper, and the
+    benchmark. This list keeps them where their order puts them.
     """
     models = normalize_catalog(catalog)["models"]
 
     def key(name: str) -> tuple:
         pref = models.get(name)
         if not pref:
-            return (0, 100000, name)
-        buried = 1 if menu_hidden(pref) else 0
-        return (buried, int(pref["order"]), name)
+            return (100000, name)
+        return (int(pref["order"]), name)
 
     names: list[str] = []
     seen: set[str] = set()
@@ -765,32 +815,78 @@ def page_menu(catalog: dict, installed: list[str]) -> list[str]:
     return sorted(names, key=key)
 
 
+def menu_place(pref: dict) -> str:
+    """What the assistant menu does with this model. The page list still shows it."""
+    job = pref.get("job")
+    if job == "benchmark":
+        return "Benchmark"
+    if job == "tasks":
+        return "Tasks"
+    if pref.get("hidden"):
+        return "Hidden"
+    return "Shown"
+
+
+def apply_menu_order(catalog: dict, names: list[str]) -> dict:
+    """The dragged sequence becomes 1, 2, 3. Models left out of that list keep their order."""
+    body = normalize_catalog(catalog)
+    models = body["models"]
+    listed: list[str] = []
+    for name in names:
+        if not name or name in listed:
+            continue
+        if name not in models:
+            models[name] = _blank_pref(order=len(listed) + 1)
+        listed.append(name)
+    for index, name in enumerate(listed, start=1):
+        models[name]["order"] = index
+    return body
+
+
 def _js(value: object) -> str:
     return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
 
 
-def render_options(catalog: dict) -> str:
+def _dialect_for(source: str) -> dict:
+    """The chat-bundle names this page uses. Current NOMAD is the first dialect."""
+    for dialect in _MENU_DIALECTS:
+        if dialect["options"] in source or dialect["options_end"] in source or dialect["think_old"] in source:
+            return dialect
+        if dialect["think_head"] in source:
+            return dialect
+    return _MENU_DIALECTS[0]
+
+
+def render_options(catalog: dict, dialect: dict | None = None) -> str:
+    dialect = dialect or _MENU_DIALECTS[0]
     hide, labels, ranks, _think = menu_pieces(catalog)
+    models = dialect["models"]
+    item = dialect["item"]
+    size = dialect["size"]
     return (
         "children:(()=>{/*"
         + LABEL_MARKER
         + f"*/const H={_js(hide)};"
         + f"const L={_js(labels)};"
         + f"const R={_js(ranks)};"
-        + "return [...U].filter(T=>!H[T.name]).sort((a,b)=>{const d=(R[a.name]??100000)-(R[b.name]??100000);return d||(a.name<b.name?-1:a.name>b.name?1:0)}).map(T=>p.jsxDEV("
-        + '"option",{value:T.name,title:T.name,children:L[T.name]||[T.name,T.size>0?` (${tf(T.size)})`:""]},T.name,!0,'
-        + OPTIONS_END
+        + f"return [...{models}].filter({item}=>!H[{item}.name]).sort((a,b)=>{{const d=(R[a.name]??100000)-(R[b.name]??100000);return d||(a.name<b.name?-1:a.name>b.name?1:0)}}).map({item}=>p.jsxDEV("
+        + f'"option",{{value:{item}.name,title:{item}.name,children:L[{item}.name]||[{item}.name,{item}.size>0?` (${{{size}({item}.size)}})`:""]}},{item}.name,!0,'
+        + dialect["options_end"]
     )
 
 
-def render_think(catalog: dict) -> str:
+def render_think(catalog: dict, dialect: dict | None = None) -> str:
+    dialect = dialect or _MENU_DIALECTS[0]
     _hide, _labels, _ranks, think = menu_pieces(catalog)
+    arg = dialect["think_arg"]
+    mapped = dialect["think_map"]
     return (
-        "Fe=M.useCallback(T=>{/*"
+        dialect["think_head"]
         + THINK_MARKER
         + "*/const D="
         + _js(think)
-        + ";return T in we?we[T]:(Object.prototype.hasOwnProperty.call(D,T)?D[T]:j)},[we,j])"
+        + f";return {arg} in {mapped}?{mapped}[{arg}]:(Object.prototype.hasOwnProperty.call(D,{arg})?D[{arg}]:j)"
+        + dialect["think_tail"]
     )
 
 
@@ -822,33 +918,34 @@ def _replace_marked(data: str, marker: str, start: str, end: str, new: str, labe
 
 def patch_bundle(source: str, catalog: dict) -> str:
     """Labels, order, the think default, and the row layout. Exact-once, then idempotent."""
-    options = render_options(catalog)
-    think = render_think(catalog)
+    dialect = _dialect_for(source)
+    options = render_options(catalog, dialect)
+    think = render_think(catalog, dialect)
     data = source
     if LABEL_MARKER not in data:
-        data = _replace_once(data, OLD_OPTIONS, options, "chat dropdown")
+        data = _replace_once(data, dialect["options"], options, "chat dropdown")
     else:
         data = _replace_marked(
             data,
             LABEL_MARKER,
             "children:(()=>{/*" + LABEL_MARKER,
-            OPTIONS_END,
+            dialect["options_end"],
             options,
             "label",
         )
     if THINK_MARKER not in data:
-        data = _replace_once(data, THINK_OLD, think, "thinking default")
+        data = _replace_once(data, dialect["think_old"], think, "thinking default")
     else:
         data = _replace_marked(
             data,
             THINK_MARKER,
-            "Fe=M.useCallback(T=>{/*" + THINK_MARKER,
-            "},[we,j])",
+            dialect["think_head"] + THINK_MARKER,
+            dialect["think_tail"],
             think,
             "thinking default",
         )
     swaps = (
-        (OLD_CLASS, NEW_CLASS, "model dropdown width"),
+        (dialect["class_old"], dialect["class_new"], "model dropdown width"),
         (OLD_MODEL_ROW, NEW_MODEL_ROW, "model row layout"),
         (OLD_HEADER, NEW_HEADER, "chat header layout"),
     )
@@ -920,35 +1017,99 @@ def _local_file(text: str) -> str:
     return ""
 
 
-def plan_install(*, tag: str, gguf: str, mmproj: str, name: str, confirm: bool, installed: list[str]) -> dict:
+def gguf_list(value: object) -> list[str]:
+    """One path per line, or a list of paths. Blank lines are dropped."""
+    if isinstance(value, (list, tuple)):
+        raw = [str(item) for item in value]
+    else:
+        raw = str(value or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return [item.strip() for item in raw if item.strip()]
+
+
+def _same_file(left: str, right: str) -> bool:
+    one = Path(left).expanduser()
+    other = Path(right).expanduser()
+    if one == other:
+        return True
+    try:
+        return one.is_file() and other.is_file() and one.samefile(other)
+    except OSError:
+        return False
+
+
+def _file_key(path: str, label: str) -> str:
+    """The name Ollama stores. A colon or a slash is refused, and the published name is kept."""
+    key = Path(path).name
+    if not key or key in (".", "..") or ":" in key or "\\" in key or "/" in key:
+        raise ValueError(f"The {label} name cannot be used: {key or path}")
+    return key
+
+
+def weight_files(paths: list[str], projector: str = "") -> list[str]:
+    """Weight files in the order they were given. Each keeps the name it was published with.
+
+    Ollama tells a split model by those names, and a second table such as an n-gram
+    file is another weight file. A picture file belongs in the projector box.
+    """
+    projector = (projector or "").strip()
+    chosen: list[str] = []
+    names: list[str] = []
+    for raw in paths:
+        path = str(Path(raw).expanduser())
+        if not path.lower().endswith(".gguf"):
+            raise ValueError("Choose a .gguf file.")
+        key = _file_key(path, "weight file")
+        if "mmproj" in key.lower():
+            raise ValueError(f"Put {key} in the projector box. It is the picture file, not a weight file.")
+        for have in chosen:
+            if _same_file(have, path):
+                raise ValueError(f"{key} is already in the list.")
+        if key in names:
+            raise ValueError(f"Two of those files are both named {key}. Each file needs its own name.")
+        if projector and _same_file(projector, path):
+            raise ValueError("The projector is already one of the weight files. Leave it only in the projector box.")
+        chosen.append(path)
+        names.append(key)
+    if projector:
+        projector_path = str(Path(projector).expanduser())
+        if not projector_path.lower().endswith(".gguf"):
+            raise ValueError("The projector file must be a .gguf file.")
+        _file_key(projector_path, "projector file")
+    return chosen
+
+
+def plan_install(
+    *,
+    tag: str,
+    gguf: str | list[str],
+    mmproj: str,
+    name: str,
+    confirm: bool,
+    installed: list[str],
+) -> dict:
     tag = (tag or "").strip()
-    gguf = (gguf or "").strip()
+    chosen = gguf_list(gguf)
     mmproj = (mmproj or "").strip()
     name = (name or "").strip()
     filed = _local_file(tag)
     if filed:
-        if gguf and Path(gguf).expanduser() != Path(filed).expanduser():
-            same = False
-            left = Path(gguf).expanduser()
-            right = Path(filed).expanduser()
-            if left.is_file() and right.is_file():
-                same = left.samefile(right)
-            if not same:
-                raise ValueError(
-                    "The library tag is one file and the GGUF box is another. "
-                    "Leave the library tag empty and keep the file in the GGUF box."
-                )
-        gguf = gguf or filed
+        others = [item for item in chosen if not _same_file(item, filed)]
+        if others:
+            raise ValueError(
+                "The library tag is one file and the GGUF list has another. "
+                "Leave the library tag empty and keep the files in the GGUF list."
+            )
+        chosen = chosen or [str(Path(filed).expanduser())]
         tag = ""
-    if tag and gguf:
+    if tag and chosen:
         raise ValueError(
             "Clear the library tag, or clear the GGUF. "
-            "A file on this computer uses the GGUF box and a new name. "
+            "A file on this computer uses the GGUF list and a new name. "
             "The library tag is only for a download such as gemma4:12b."
         )
-    if not tag and not gguf:
+    if not tag and not chosen:
         raise ValueError("Enter a library tag or choose a GGUF file.")
-    if mmproj and not gguf:
+    if mmproj and not chosen:
         raise ValueError("A projector file is used with a GGUF file.")
     if tag:
         tag = clean_name(tag)
@@ -956,17 +1117,21 @@ def plan_install(*, tag: str, gguf: str, mmproj: str, name: str, confirm: bool, 
         if reason and not confirm:
             raise ValueError(reason)
         return {"kind": "pull", "name": tag, "warning": reason or ""}
+    files = weight_files(chosen, mmproj)
     name = clean_name(name)
-    if not gguf.lower().endswith(".gguf"):
-        raise ValueError("Choose a .gguf file.")
-    if mmproj and not mmproj.lower().endswith(".gguf"):
-        raise ValueError("The projector file must be a .gguf file.")
     if name in installed:
         raise ValueError("That name already exists. Delete it before creating it again.")
-    reason = forked_reason(gguf, mmproj, name)
+    reason = forked_reason(*files, mmproj, name)
     if reason and not confirm:
         raise ValueError(reason)
-    return {"kind": "gguf", "name": name, "gguf": gguf, "mmproj": mmproj, "warning": reason or ""}
+    return {
+        "kind": "gguf",
+        "name": name,
+        "gguf": files[0],
+        "ggufs": files,
+        "mmproj": mmproj,
+        "warning": reason or "",
+    }
 
 
 def slug_for(name: str) -> str:
@@ -1483,6 +1648,33 @@ def _chat_bundle(container: str) -> str:
     return found[0]
 
 
+def remote_ai_url(install) -> str:
+    """The remote AI API NOMAD is using, or empty when chat is on local models."""
+    from nomad_turbo.store import get_kv
+
+    value = (get_kv(install, "ai.remoteOllamaUrl") or "").strip()
+    # NOMAD clears the setting to NULL, which MySQL prints as that word.
+    return "" if value.upper() == "NULL" else value
+
+
+def menu_write_plan(source: str, catalog: dict, remote_url: str | None) -> tuple[str, str]:
+    """Decide whether the chat page needs a rewrite.
+
+    A remote AI API supplies its own model list, so that page is left alone.
+    A local page is rewritten only when the saved menu differs from it.
+    A page whose dropdown code changed is left unchanged.
+    """
+    if (remote_url or "").strip():
+        return "remote", "NOMAD is using the remote AI API. The chat menu was left as it is."
+    try:
+        patched = patch_bundle(source, catalog)
+    except MenuPatchError as exc:
+        return "blocked", str(exc)
+    if patched == source:
+        return "same", "The chat menu already matches this list."
+    return "write", patched
+
+
 def publish_menu(install, catalog: dict) -> str:
     """Write the menu into the running admin container. An unchanged file is left alone."""
     with _publish_lock:
@@ -1491,9 +1683,10 @@ def publish_menu(install, catalog: dict) -> str:
         local = Path("/tmp") / f"nomad-turbo-{Path(remote).name}"
         _run(["docker", "cp", f"{container}:{remote}", str(local)])
         original = local.read_text(encoding="utf-8")
-        patched = patch_bundle(original, catalog)
-        if patched == original:
-            return "The chat menu already matches this list."
+        action, detail = menu_write_plan(original, catalog, remote_ai_url(install))
+        if action != "write":
+            return detail
+        patched = detail
         patch_dir = friendly_patch_dir()
         if patch_dir is not None:
             backup = patch_dir / "original" / Path(remote).name

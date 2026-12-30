@@ -237,8 +237,13 @@ def start_embedder(
     use_gpu: bool,
     gpu_index: int | None,
     sequences: int = 1,
+    shape: tuple[int, int] | None = None,
+    cache: str = "",
 ) -> tuple[str, str]:
     """One llama-server. The model is loaded once.
+
+    `shape` is (slots, batch tokens) chosen by the server plan. `cache` names
+    a Docker volume that keeps compiled GPU kernels between starts.
 
     Sequences are slots in that server. Each keeps a 2048-token context, and
     the total context grows with the slot count. Callers send many chunks
@@ -248,6 +253,13 @@ def start_embedder(
     from nomad_turbo.slots import embed_server_shape
 
     slot_count, total_ctx = embed_server_shape(sequences)
+    batch_tokens = 8192
+    if shape is not None:
+        from nomad_turbo.slots import SEQUENCE_CONTEXT
+
+        slot_count = max(1, int(shape[0]))
+        total_ctx = slot_count * SEQUENCE_CONTEXT
+        batch_tokens = max(SEQUENCE_CONTEXT, int(shape[1]))
     name = "nomad-turbo-embed"
     _remove_ours(name)
     command = [
@@ -280,6 +292,17 @@ def start_embedder(
             "-e",
             "CUDA_VISIBLE_DEVICES=0",
         ]
+        if cache:
+            # The driver compiles kernels on first use. Keeping them makes
+            # the next start, and the first requests, much quicker.
+            command += [
+                "-v",
+                f"{cache}:/cuda-cache",
+                "-e",
+                "CUDA_CACHE_PATH=/cuda-cache",
+                "-e",
+                "CUDA_CACHE_MAXSIZE=536870912",
+            ]
     command += [
         "--entrypoint",
         "/usr/lib/ollama/llama-server",
@@ -302,9 +325,9 @@ def start_embedder(
         "-np",
         str(slot_count),
         "-b",
-        "8192",
+        str(batch_tokens),
         "-ub",
-        "8192",
+        str(batch_tokens),
     ]
     if use_gpu and gpu_index is not None:
         # Matmul stays on the card. The extra CPU threads only spin between
@@ -620,6 +643,7 @@ _token_cache_lock = threading.Lock()
 _TOKEN_CACHE_MAX = 65536
 
 _WORD_RE = re.compile(r"[^\W_]+|_|\s+|[^\w\s]", re.UNICODE)
+_PART_RE = re.compile(r"[^\W_]+|_|[^\w\s]", re.UNICODE)
 _TOKEN_END = None
 
 
@@ -690,6 +714,9 @@ class _NomicCounter:
             if category == "Mn" or (category[0] == "C" and not char.isspace()):
                 mapping[code] = None
         self._strip = str.maketrans(mapping)
+        # ASCII has no combining marks. Only its control characters are stripped.
+        self._strip_ascii = str.maketrans({code: None for code in mapping if code < 128})
+        self._pieces: dict[str, int] = {}
 
     def _longest(self, trie: dict, chars: str, start: int, end: int) -> int | None:
         node = trie
@@ -703,25 +730,41 @@ class _NomicCounter:
         return best
 
     def count(self, text: str) -> int:
-        text = unicodedata.normalize("NFD", text.lower()).translate(self._strip)
+        text = text.lower()
+        if text.isascii():
+            text = text.translate(self._strip_ascii)
+        else:
+            text = unicodedata.normalize("NFD", text).translate(self._strip)
         total = 0
-        for part in _WORD_RE.findall(text):
-            if not part or part.isspace():
-                continue
-            if part in self.whole:
+        whole = self.whole
+        pieces = self._pieces
+        for part in _PART_RE.findall(text):
+            if part in whole:
                 total += 1
                 continue
-            end = len(part)
-            pos = 0
-            first = True
-            while pos < end:
-                nxt = self._longest(self.start if first else self.cont, part, pos, end)
-                total += 1
-                if nxt is None:
-                    pos += 1
-                else:
-                    pos = nxt
-                first = False
+            known = pieces.get(part)
+            if known is None:
+                known = self._split_count(part)
+                if len(pieces) > 100000:
+                    pieces.clear()
+                if len(part) <= 64:
+                    pieces[part] = known
+            total += known
+        return total
+
+    def _split_count(self, part: str) -> int:
+        total = 0
+        end = len(part)
+        pos = 0
+        first = True
+        while pos < end:
+            nxt = self._longest(self.start if first else self.cont, part, pos, end)
+            total += 1
+            if nxt is None:
+                pos += 1
+            else:
+                pos = nxt
+            first = False
         return total
 
 

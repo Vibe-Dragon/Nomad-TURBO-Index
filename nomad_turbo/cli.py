@@ -1,11 +1,12 @@
 """Desktop and command line entry points.
 
 `plan` prints a hardware-derived call size. It does not pause NOMAD and it
-does not start indexing. The window command only opens the control window.
+does not start indexing. The window command opens the control window. Stay on starts a session from that window.
 """
 
 from __future__ import annotations
 
+import fcntl
 import logging
 import os
 import shutil
@@ -37,6 +38,19 @@ def _log_path() -> Path:
 
 def _pid_path() -> Path:
     return state_dir() / "pid"
+
+
+def _recover_lock_path() -> Path:
+    return state_dir() / "recover.lock"
+
+
+def _recover_pid_path() -> Path:
+    return state_dir() / "recover.pid"
+
+
+# Held for the whole recovery. A second click must not start another one.
+_recover_lock_fd: int | None = None
+RECOVER_BUSY = 2
 
 
 def _configure_log() -> None:
@@ -84,7 +98,7 @@ def cmd_install() -> int:
     print(f"config: {path}")
     print(f"shortcut: {shortcut_path()}")
     print("Click the desktop icon to open the indexing window.")
-    print("It does not start or stop indexing. The tray icon changes colour while indexing or repairing.")
+    print("It does not stop indexing. Stay on starts a session when the window opens. The tray icon changes colour while indexing or repairing.")
     return 0
 
 
@@ -209,8 +223,94 @@ def _raise_window(pid: int) -> None:
     os.kill(pid, signal.SIGUSR1)
 
 
+def _recover_pid() -> int | None:
+    path = _recover_pid_path()
+    if not path.exists():
+        return None
+    try:
+        pid = int(path.read_text().strip())
+    except ValueError:
+        return None
+    if _pid_alive(pid):
+        return pid
+    return None
+
+
+def _try_recover_lock() -> bool:
+    """Take the recovery lock. False when another process already holds it."""
+    global _recover_lock_fd
+    if _recover_lock_fd is not None:
+        return True
+    path = _recover_lock_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+    for _ in range(8):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            time.sleep(0.05)
+            continue
+        _recover_lock_fd = fd
+        return True
+    os.close(fd)
+    return False
+
+
+def _release_recover_lock() -> None:
+    global _recover_lock_fd
+    fd = _recover_lock_fd
+    _recover_lock_fd = None
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def recover_busy() -> bool:
+    """True when another process is putting the paused embed queue back."""
+    pid = _recover_pid()
+    if pid is not None and pid != os.getpid():
+        return True
+    path = _recover_lock_path()
+    if not path.exists():
+        return False
+    fd = os.open(path, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def raise_recover_window() -> None:
+    """Ask the recovery already running to show its progress window."""
+    for _ in range(30):
+        pid = _recover_pid()
+        if pid and pid != os.getpid():
+            try:
+                os.kill(pid, signal.SIGUSR1)
+            except OSError:
+                pass
+            return
+        time.sleep(0.1)
+
+
 def cmd_start() -> int:
-    recover_quiet()
+    if recover_busy():
+        raise_recover_window()
+        print("recovering a paused embed queue")
+        return 0
+    outcome = recover_quiet()
+    if outcome == RECOVER_BUSY:
+        raise_recover_window()
+        print("recovering a paused embed queue")
+        return 0
     pid = _running_pid()
     if pid:
         if _turbo_running():
@@ -285,6 +385,10 @@ def cmd_toggle() -> int:
         _raise_window(pid)
         write_shortcut(False)
         return 0
+    if recover_busy():
+        raise_recover_window()
+        print("recovering a paused embed queue")
+        return 0
     return cmd_start()
 
 
@@ -303,28 +407,52 @@ def cmd_recover() -> int:
     if not paused:
         write_shortcut(False)
         return 0
+    if not _try_recover_lock():
+        raise_recover_window()
+        return RECOVER_BUSY
+    _recover_pid_path().write_text(str(os.getpid()))
     _configure_log()
     logging.getLogger("nomad_turbo").info("recovering a turbo run that died while the embed queue was paused")
     try:
         from nomad_turbo.engine import recover_paused
+        from nomad_turbo.prompt import display_available
+        from nomad_turbo.recover_progress import run_with_progress
 
-        resumed = recover_paused()
+        def _work(report) -> int:
+            resumed = recover_paused(report)
+            if not resumed:
+                # Leave the repair-hold sentence on screen long enough to read.
+                time.sleep(2)
+            write_shortcut(False)
+            if resumed:
+                _notify(
+                    "NOMAD Turbo",
+                    "Turbo had stopped uncleanly. NOMAD embedding is resumed and the ingest policy is put back.",
+                )
+            else:
+                _notify("NOMAD Turbo", "A repair delete may still be running. Embedding stays paused.")
+            return 0
+
+        return run_with_progress(_work, display=display_available())
     except Exception:
         logging.getLogger("nomad_turbo").exception("recover failed")
         return 1
-    write_shortcut(False)
-    if resumed:
-        _notify("NOMAD Turbo", "Turbo had stopped uncleanly. NOMAD embedding is resumed and the ingest policy is put back.")
-    else:
-        _notify("NOMAD Turbo", "A repair delete may still be running. Embedding stays paused.")
-    return 0
+    finally:
+        pid_path = _recover_pid_path()
+        if pid_path.exists():
+            try:
+                if pid_path.read_text().strip() == str(os.getpid()):
+                    pid_path.unlink()
+            except OSError:
+                pass
+        _release_recover_lock()
 
 
-def recover_quiet() -> None:
+def recover_quiet() -> int:
     try:
-        cmd_recover()
+        return cmd_recover()
     except DiscoverError:
-        return
+        return 0
 
 
 def cmd_status() -> int:
@@ -333,6 +461,8 @@ def cmd_status() -> int:
         print("turbo on")
     elif pid:
         print("window open, turbo off")
+    elif recover_busy():
+        print("recovering a paused embed queue")
     else:
         print("turbo off")
     status = state_dir() / "status.json"
@@ -340,6 +470,33 @@ def cmd_status() -> int:
         print(status.read_text().strip())
     print(f"shortcut: {shortcut_path()}")
     return 0
+
+
+def cmd_remote_search(action: str) -> int:
+    from nomad_turbo import remote_search
+
+    if action not in ("status", "on", "off"):
+        print("usage: nomad-turbo remote-search [status|on|off]")
+        return 2
+    install = load_install()
+    try:
+        if action == "status":
+            status = remote_search.read_status(install, state_dir())
+            if not status.available:
+                print("NOMAD has no remote AI server set up.")
+            else:
+                print(f"remote search {'on' if status.on else 'off'}: {status.shown()}")
+                if status.problem:
+                    print(status.problem)
+            return 0
+        if _turbo_running():
+            print("nomad-turbo: stop indexing first", file=sys.stderr)
+            return 1
+        print(remote_search.set_enabled(install, state_dir(), action == "on", print))
+        return 0
+    except RuntimeError as exc:
+        print(f"nomad-turbo: {exc}", file=sys.stderr)
+        return 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -364,7 +521,9 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_recover()
         if command == "status":
             return cmd_status()
-        print("commands: install, plan, toggle, start, stop, status, recover, run, window")
+        if command == "remote-search":
+            return cmd_remote_search(args[1] if len(args) > 1 else "status")
+        print("commands: install, plan, toggle, start, stop, status, recover, run, window, remote-search")
         return 2
     except DiscoverError as exc:
         print(f"nomad-turbo: {exc}", file=sys.stderr)

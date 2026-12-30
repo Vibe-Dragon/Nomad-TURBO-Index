@@ -37,11 +37,14 @@ from nomad_turbo.chat_models import (
     modelfile_overrides,
     http_request,
     incoming_paths,
+    apply_menu_order,
     menu_pieces,
+    menu_place,
     merge_live,
     next_chat_model,
     parse_show,
     parse_tags,
+    menu_write_plan,
     patch_bundle,
     plan_install,
     read_catalog,
@@ -159,7 +162,7 @@ class CatalogTest(unittest.TestCase):
         order = visible_menu(default_catalog(), INSTALLED + ["zzz:1b", "aaa:1b"])
         self.assertEqual(order[-2:], ["aaa:1b", "zzz:1b"])
 
-    def test_the_page_list_follows_order_and_puts_hidden_jobs_last(self):
+    def test_the_page_list_follows_the_saved_order(self):
         catalog = default_catalog()
         order = page_menu(catalog, INSTALLED)
         self.assertEqual(order[:8], VISIBLE)
@@ -168,12 +171,32 @@ class CatalogTest(unittest.TestCase):
         catalog["models"]["gemma4:12b"]["order"] = 50
         catalog["models"]["qwen3.5:9b-q4_K_M"]["hidden"] = True
         order = page_menu(catalog, INSTALLED)
-        self.assertLess(order.index("gemma4:12b"), order.index("qwen3.5:9b-q4_K_M"))
-        self.assertLess(order.index("qwen3.5:9b-q4_K_M"), order.index(BENCHMARK_MODEL))
+        self.assertLess(order.index("qwen3.5:9b-q4_K_M"), order.index("gemma4:12b"))
+        self.assertNotIn("qwen3.5:9b-q4_K_M", visible_menu(catalog, INSTALLED))
+        catalog["models"][BENCHMARK_MODEL]["order"] = 0
+        order = page_menu(catalog, INSTALLED)
+        self.assertEqual(order[0], BENCHMARK_MODEL)
+        self.assertNotIn(BENCHMARK_MODEL, visible_menu(catalog, INSTALLED))
         order = page_menu(default_catalog(), INSTALLED + ["zzz:1b", "aaa:1b"])
-        self.assertLess(order.index("eriktonon/bonsai-2-uncensored:27b"), order.index("aaa:1b"))
+        self.assertLess(order.index(BENCHMARK_MODEL), order.index("aaa:1b"))
         self.assertLess(order.index("aaa:1b"), order.index("zzz:1b"))
-        self.assertLess(order.index("zzz:1b"), order.index(BENCHMARK_MODEL))
+
+    def test_a_drag_rewrites_the_order_and_leaves_the_hidden_ones_out_of_the_menu(self):
+        catalog = default_catalog()
+        names = page_menu(catalog, INSTALLED)
+        flipped = list(reversed(names))
+        updated = apply_menu_order(catalog, flipped)
+        self.assertEqual(page_menu(updated, INSTALLED), flipped)
+        self.assertEqual(updated["models"][flipped[0]]["order"], 1)
+        self.assertEqual(updated["models"][flipped[-1]]["order"], len(flipped))
+        shown = [name for name in flipped if not updated["models"][name]["hidden"] and updated["models"][name]["job"] == "chat"]
+        self.assertEqual(visible_menu(updated, INSTALLED), shown)
+        self.assertEqual(menu_place(updated["models"][BENCHMARK_MODEL]), "Benchmark")
+        self.assertEqual(menu_place(updated["models"]["huihui_ai/qwen3.5-abliterated:2b"]), "Tasks")
+        self.assertEqual(menu_place(default_catalog()["models"]["qwen2.5:3b"]), "Hidden")
+        self.assertEqual(menu_place(default_catalog()["models"]["gemma4:12b"]), "Shown")
+        kept = apply_menu_order(catalog, names[:2])
+        self.assertEqual(kept["models"]["gemma4:26b"]["order"], 5)
 
     def test_a_saved_tasks_model_wins_and_a_round_trip_keeps_it(self):
         catalog = merge_live(default_catalog(), INSTALLED, "huihui_ai/qwen3.5-abliterated:2b")
@@ -242,7 +265,7 @@ class MenuPatchTest(unittest.TestCase):
         self.assertIn('"gemma4:12b":true', text)
         self.assertIn('"gemma4:26b":false', text)
         self.assertNotIn("bonsai-2.5:27b", text)
-        self.assertIn("T in we?we[T]", text)
+        self.assertIn("M in Se?Se[M]", text)
         self.assertIn("hasOwnProperty", text)
 
     def test_a_quote_in_a_label_stays_inside_the_string(self):
@@ -252,12 +275,57 @@ class MenuPatchTest(unittest.TestCase):
         self.assertIn(r"Say \"hi\"", text)
         self.assertNotIn('Say "hi"', text)
 
+    def test_the_menu_is_rewritten_only_when_the_local_page_needs_it(self):
+        catalog = default_catalog()
+        stock = _fixture()
+        action, patched = menu_write_plan(stock, catalog, "")
+        self.assertEqual(action, "write")
+        self.assertNotEqual(patched, stock)
+        same, note = menu_write_plan(patched, catalog, None)
+        self.assertEqual(same, "same")
+        self.assertIn("already matches", note)
+        remote, remote_note = menu_write_plan(stock, catalog, "http://127.0.0.1:47831/v1")
+        self.assertEqual(remote, "remote")
+        self.assertIn("remote AI API", remote_note)
+        blocked, blocked_note = menu_write_plan("no dropdown here", catalog, "")
+        self.assertEqual(blocked, "blocked")
+        self.assertIn("nothing was written", blocked_note)
+
     def test_a_missing_or_repeated_snippet_writes_nothing(self):
         with self.assertRaises(Exception):
             patch_bundle("no dropdown here", default_catalog())
         doubled = _fixture() + OLD_OPTIONS
         with self.assertRaises(Exception):
             patch_bundle(doubled, default_catalog())
+
+    def test_the_live_1_37_bundle_patches_when_nomad_is_running(self):
+        import subprocess
+
+        found = subprocess.run(
+            ["docker", "exec", "nomad_admin", "sh", "-c", "grep -l 'id:\"model-select\"' /app/public/assets/*.js"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        paths = [line for line in (found.stdout or "").split() if line]
+        if found.returncode != 0 or len(paths) != 1:
+            self.skipTest("the live chat bundle is not available")
+        copied = subprocess.run(
+            ["docker", "exec", "nomad_admin", "cat", paths[0]],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if copied.returncode != 0 or OLD_OPTIONS not in copied.stdout:
+            self.skipTest("the live chat bundle is not the 1.37.0 dropdown")
+        patched = patch_bundle(copied.stdout, default_catalog())
+        again = patch_bundle(patched, default_catalog())
+        self.assertEqual(patched, again)
+        self.assertEqual(patched.count(LABEL_MARKER), 1)
+        self.assertEqual(patched.count(THINK_MARKER), 1)
+        self.assertIn("[...G]", patched)
+        self.assertIn("sf(", patched)
+        self.assertNotIn(OLD_OPTIONS, patched)
 
     def test_the_stock_bundle_patches_when_it_is_on_disk(self):
         if not ORIGINAL.is_file():
@@ -268,8 +336,11 @@ class MenuPatchTest(unittest.TestCase):
         self.assertEqual(patched, again)
         self.assertEqual(patched.count(LABEL_MARKER), 1)
         self.assertEqual(patched.count(THINK_MARKER), 1)
-        self.assertEqual(source.count(OLD_OPTIONS), 1)
-        self.assertEqual(patched.count(OLD_OPTIONS), 0)
+        from nomad_turbo.chat_models import OLD_OPTIONS_1353
+
+        stock_options = OLD_OPTIONS if OLD_OPTIONS in source else OLD_OPTIONS_1353
+        self.assertEqual(source.count(stock_options), 1)
+        self.assertEqual(patched.count(stock_options), 0)
         self.assertIn("const D={}", patched)
         self.assertTrue(backup_should_save(source, False))
         self.assertFalse(backup_should_save(patched, False))
@@ -455,8 +526,58 @@ class GuardTest(unittest.TestCase):
             installed=[],
         )
         self.assertEqual(planned["kind"], "gguf")
+        self.assertEqual(planned["ggufs"], ["/tmp/Ternary-Q2_0.gguf"])
         pull = plan_install(tag="gemma4:12b", gguf="", mmproj="", name="", confirm=False, installed=["gemma4:12b"])
         self.assertEqual(pull["kind"], "pull")
+        several = plan_install(
+            tag="",
+            gguf=["/tmp/model-00001-of-00002.gguf", "/tmp/model-00002-of-00002.gguf\n"],
+            mmproj="/tmp/mmproj-f16.gguf",
+            name="qwen:35b",
+            confirm=True,
+            installed=[],
+        )
+        self.assertEqual(
+            several["ggufs"],
+            ["/tmp/model-00001-of-00002.gguf", "/tmp/model-00002-of-00002.gguf"],
+        )
+        self.assertEqual(several["gguf"], several["ggufs"][0])
+        lines = plan_install(
+            tag="",
+            gguf="/tmp/weights.gguf\n/tmp/ngram.gguf\n",
+            mmproj="",
+            name="a:1b",
+            confirm=True,
+            installed=[],
+        )
+        self.assertEqual(lines["ggufs"], ["/tmp/weights.gguf", "/tmp/ngram.gguf"])
+        with self.assertRaises(ValueError) as duplicate:
+            plan_install(
+                tag="",
+                gguf=["/tmp/a/model.gguf", "/tmp/b/model.gguf"],
+                mmproj="",
+                name="a:1b",
+                confirm=True,
+                installed=[],
+            )
+        self.assertIn("both named", str(duplicate.exception))
+        with self.assertRaises(ValueError) as picture:
+            plan_install(tag="", gguf=["/tmp/mmproj-f16.gguf"], mmproj="", name="a:1b", confirm=True, installed=[])
+        self.assertIn("projector box", str(picture.exception))
+        with self.assertRaises(ValueError) as again:
+            plan_install(
+                tag="",
+                gguf=["/tmp/a.gguf", "/tmp/a.gguf"],
+                mmproj="",
+                name="a:1b",
+                confirm=True,
+                installed=[],
+            )
+        self.assertIn("already in the list", str(again.exception))
+        with self.assertRaises(ValueError):
+            plan_install(tag="", gguf=["/tmp/a.gguf"], mmproj="/tmp/a.gguf", name="a:1b", confirm=True, installed=[])
+        with self.assertRaises(ValueError):
+            plan_install(tag="", gguf="/tmp/weights.bin", mmproj="", name="a:1b", confirm=True, installed=[])
 
     def test_a_copy_uses_arguments_and_checks_free_space(self):
         host, container = incoming_paths("/opt/project-nomad/ollama/models", "bonsai-2.5:27b")
@@ -600,6 +721,7 @@ class PageSourceTest(unittest.TestCase):
             "models_new_name",
             "models_fork",
             "models_embed",
+            "models_remote_search",
         ):
             self.assertIn(f'TIPS["{key}"]', page)
         from nomad_turbo.tips import TIPS
@@ -621,6 +743,10 @@ class PageSourceTest(unittest.TestCase):
         self.assertNotIn("nucleus", joined)
         self.assertIn("set_width_chars(24)", page)
         self.assertNotIn("FileChooserButton", page)
+        self.assertIn('label="Change order"', page)
+        self.assertIn("set_reorderable(True)", page)
+        self.assertIn("set_select_multiple(True)", page)
+        self.assertNotIn("order_entry", page)
         tips = (ROOT / "nomad_turbo" / "tips.py").read_text(encoding="utf-8").lower()
         self.assertNotIn("this machine", tips)
         self.assertNotIn("5060", tips)

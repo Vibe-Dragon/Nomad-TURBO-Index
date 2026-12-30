@@ -216,6 +216,29 @@ def drop_should_wait(reason: str, waited_s: float, *, limit_s: float = 600) -> b
     return False
 
 
+def stay_on_opens_session(
+    *,
+    keep_control: bool,
+    armed: bool,
+    rows_ready: bool,
+    qdrant_ready: bool,
+    scanning: bool,
+    work_alive: bool,
+    repair_hold: bool,
+) -> bool:
+    """Stay on starts a session when the window opens, even with an empty queue.
+
+    Stop clears the arm, so the same open window stays idle until Start.
+    A later open arms it again. Repair that still holds the embed queue
+    waits.
+    """
+    if not keep_control or not armed or repair_hold:
+        return False
+    if scanning or not rows_ready or not qdrant_ready or work_alive:
+        return False
+    return True
+
+
 def hand_back_when_idle(*, keep_control: bool, downloads_pending: bool) -> bool:
     """An empty queue ends the run, unless the user asked turbo to stay.
 

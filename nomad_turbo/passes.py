@@ -11,8 +11,10 @@ from __future__ import annotations
 import hashlib
 import re
 import sqlite3
+import struct
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 
 _WORD = re.compile(r"[A-Za-z0-9]+")
@@ -459,21 +461,61 @@ def fnv64(text: str) -> int:
     return value
 
 
+_PRINT_WORD = re.compile(r"[a-z0-9]{2,}")
+# Each hash bit gets its own 32-bit counter inside one integer, so one
+# addition counts all 64 bits. A counter cannot overflow below 2**31 words.
+_LANE_SPREAD = tuple(
+    b"".join(struct.pack("<I", (byte >> bit) & 1) for bit in range(8)) for byte in range(256)
+)
+_LANES = struct.Struct("<64I")
+_LANE_CACHE: dict[str, int] = {}
+_LANE_CACHE_MAX = 60000
+
+
+def _spread(token: str) -> int:
+    raw = fnv64(token).to_bytes(8, "little")
+    return int.from_bytes(b"".join(map(_LANE_SPREAD.__getitem__, raw)), "little")
+
+
+def _print_of(tokens: list[str]) -> tuple[int, int]:
+    total = len(tokens)
+    if not total:
+        return 0, 0
+    cache = _LANE_CACHE
+    if len(cache) > _LANE_CACHE_MAX:
+        cache.clear()
+    get = cache.get
+    lanes = 0
+    for token, count in Counter(tokens).items():
+        spread = get(token)
+        if spread is None:
+            spread = _spread(token)
+            if len(token) <= 32:
+                cache[token] = spread
+        lanes += spread if count == 1 else spread * count
+    value = 0
+    # A bit is set when more than half of the words have it.
+    for index, weight in enumerate(_LANES.unpack(lanes.to_bytes(256, "little"))):
+        if weight * 2 > total:
+            value |= 1 << index
+    return value, total
+
+
 def fingerprint(text: str) -> tuple[int, int]:
     """64-bit simhash of the words, and how many words went into it."""
-    tokens = re.findall(r"[a-z0-9]{2,}", (text or "").lower())
-    if not tokens:
-        return 0, 0
-    bits = [0] * 64
-    for token in tokens:
-        hashed = fnv64(token)
-        for index in range(64):
-            bits[index] += 1 if (hashed >> index) & 1 else -1
-    value = 0
-    for index, weight in enumerate(bits):
-        if weight > 0:
-            value |= 1 << index
-    return value, len(tokens)
+    return _print_of(_PRINT_WORD.findall((text or "").lower()))
+
+
+def long_fingerprint(text: str) -> tuple[int, int] | None:
+    """The fingerprint of a text long enough to compare. None for a short one."""
+    text = text or ""
+    # Every word takes at least two characters and a separator.
+    if len(text) < FINGERPRINT_WORDS * 3 - 1 and text.isascii():
+        return None
+    tokens = _PRINT_WORD.findall(text.lower())
+    if len(tokens) < FINGERPRINT_WORDS:
+        return None
+    return _print_of(tokens)
 
 
 def same_work(left: tuple[int, int], right: tuple[int, int]) -> bool:
@@ -529,8 +571,10 @@ class ArticlePrints:
             handle.close()
 
     def duplicate(self, text: str) -> bool:
-        current = fingerprint(text)
-        if current[1] < FINGERPRINT_WORDS:
+        return self.duplicate_print(long_fingerprint(text))
+
+    def duplicate_print(self, current: tuple[int, int] | None) -> bool:
+        if current is None or current[1] < FINGERPRINT_WORDS:
             return False
         return self._matches(current)
 
@@ -575,8 +619,10 @@ class ArticlePrints:
         return True
 
     def keep(self, text: str) -> None:
-        current = fingerprint(text)
-        if current[1] < FINGERPRINT_WORDS:
+        self.keep_print(long_fingerprint(text))
+
+    def keep_print(self, current: tuple[int, int] | None) -> None:
+        if current is None or current[1] < FINGERPRINT_WORDS:
             return
         if not self._remember(current):
             return
@@ -617,15 +663,27 @@ class ArticlePrints:
 
 
 def normalize_chunk(text: str) -> str:
-    return re.sub(r"\s+", " ", (text or "").lower()).strip()
+    # str.split() breaks on the same characters as \s.
+    return " ".join((text or "").lower().split())
 
 
 def chunk_key(text: str) -> str | None:
     """Hash of a long chunk. Short chunks are not deduped."""
+    # Lowercasing can lengthen a few characters, so only ASCII skips early.
+    if not text or (len(text) < CHUNK_DEDUPE_CHARS and text.isascii()):
+        return None
     normal = normalize_chunk(text)
     if len(normal) < CHUNK_DEDUPE_CHARS:
         return None
     return hashlib.sha256(normal.encode("utf-8")).hexdigest()
+
+
+# Keys per statement. One statement takes the interpreter lock once.
+_LEDGER_GROUP = 400
+
+
+def _marks(count: int) -> str:
+    return ",".join(["?"] * count)
 
 
 class ChunkLedger:
@@ -644,6 +702,8 @@ class ChunkLedger:
         self._db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         self._db.execute("create table if not exists chunks (hash text primary key)")
         self._db.commit()
+        # 64 MiB of pages. The default 2 MiB re-reads the index of a large ledger.
+        self._db.execute("pragma cache_size = -65536")
 
     def seen(self, text: str) -> bool:
         key = chunk_key(text)
@@ -652,6 +712,19 @@ class ChunkLedger:
         with self._lock:
             row = self._db.execute("select 1 from chunks where hash = ?", (key,)).fetchone()
         return row is not None
+
+    def seen_keys(self, keys) -> set[str]:
+        """Which of these chunk keys are stored. Many keys share one query."""
+        wanted = sorted({key for key in keys if key is not None})
+        found: set[str] = set()
+        for start in range(0, len(wanted), _LEDGER_GROUP):
+            group = wanted[start : start + _LEDGER_GROUP]
+            with self._lock:
+                rows = self._db.execute(
+                    f"select hash from chunks where hash in ({_marks(len(group))})", group
+                ).fetchall()
+            found.update(row[0] for row in rows)
+        return found
 
     def remember(self, text: str) -> None:
         self.remember_many((text,))
@@ -667,15 +740,19 @@ class ChunkLedger:
         for text in texts:
             key = chunk_key("" if text is None else str(text))
             if key is not None:
-                keys.append((key,))
+                keys.append(key)
         if not keys:
             return
+        keys.sort()
         with self._lock:
             try:
                 if self._db.in_transaction:
                     self._db.rollback()
                 self._db.execute("BEGIN IMMEDIATE")
-                self._db.executemany("insert or ignore into chunks (hash) values (?)", keys)
+                for start in range(0, len(keys), _LEDGER_GROUP):
+                    group = keys[start : start + _LEDGER_GROUP]
+                    values = ",".join(["(?)"] * len(group))
+                    self._db.execute(f"insert or ignore into chunks (hash) values {values}", group)
                 self._db.commit()
             except Exception:
                 if self._db.in_transaction:

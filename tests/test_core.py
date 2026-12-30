@@ -1319,6 +1319,15 @@ class SpeedTest(unittest.TestCase):
         del bare["active"]
         defaulted = _points_for(install, [[0.0] * 768], ["body"], bare, 0)
         self.assertIs(defaulted[0]["payload"]["active"], True)
+        from nomad_turbo.chunking import chunk_text_hash
+
+        self.assertEqual(defaulted[0]["payload"]["text_hash"], chunk_text_hash("body"))
+        self.assertEqual(chunk_text_hash("  Body\n\ttext  "), chunk_text_hash("Body text"))
+        self.assertEqual(chunk_text_hash("\ufeffhello"), chunk_text_hash("hello"))
+        self.assertEqual(chunk_text_hash("a\ufeffb"), chunk_text_hash("a b"))
+        self.assertNotEqual(chunk_text_hash("a\x1cb"), chunk_text_hash("a b"))
+        self.assertNotEqual(chunk_text_hash("a\x85b"), chunk_text_hash("a b"))
+        self.assertEqual(chunk_text_hash("body"), "02083f4579e08a612425c0c1a17ee47add783b94")
 
     def test_a_partial_article_is_not_emitted(self):
         feed = ArticleFeed()
@@ -2289,10 +2298,14 @@ class SpeedTest(unittest.TestCase):
         finally:
             store._request = original
         index_calls = [item for item in calls if item[1].endswith("/index")]
-        self.assertEqual([item[0] for item in index_calls], ["PUT", "PUT", "PUT"])
+        self.assertEqual([item[0] for item in index_calls], ["PUT", "PUT", "PUT", "PUT", "PUT"])
         self.assertEqual(
             [item[2]["field_name"] for item in index_calls],
-            ["source", "content_type", "collection"],
+            ["source", "content_type", "collection", "text_hash", "active"],
+        )
+        self.assertEqual(
+            [item[2]["field_schema"] for item in index_calls],
+            ["keyword", "keyword", "keyword", "keyword", "bool"],
         )
         self.assertNotIn("could not index payload field", "\n".join(caught.output))
         self.assertFalse(any(item[2] and item[2].get("vectors") for item in calls))

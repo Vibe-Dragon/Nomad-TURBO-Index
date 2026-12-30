@@ -2033,6 +2033,7 @@ class IndexPageControlsTest(unittest.TestCase):
                 "Stay on after the last file, and index new files as they arrive",
                 app.keep_check.get_tooltip_text(),
             )
+            self.assertIn("Opening the window starts a session", app.keep_check.get_tooltip_text())
             self.assertFalse(app.parallel_ocr.get_active())
             self.assertIn("Experimental", app.parallel_ocr.get_tooltip_text())
             self.assertNotIn(app.parallel_ocr, app.ocr_group.get_children())

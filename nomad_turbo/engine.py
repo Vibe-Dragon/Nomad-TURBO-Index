@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from nomad_turbo.chunking import DOCUMENT_PREFIX, keywords, mean_tokens
+from nomad_turbo.chunking import DOCUMENT_PREFIX, chunk_text_hash, keywords, mean_tokens
 from nomad_turbo.decisions import (
     article_outcome,
     choose_resume,
@@ -42,11 +42,13 @@ from nomad_turbo.decisions import (
 from nomad_turbo.catalog import origin_for, wipe_allowed
 from nomad_turbo.desktop import write_shortcut
 from nomad_turbo.discover import Install, load_install, state_dir
-from nomad_turbo.packing import ArticleFeed, PreparedArticle, prepare_article
+from nomad_turbo.packing import ArticleFeed, PreparedArticle, drop_payloads, prepare_article, prepared_payloads
 from nomad_turbo.passes import (
     ArticlePrints,
     article_plain,
+    chunk_key,
     library_ledger,
+    long_fingerprint,
     pass_label,
     reset_library_ledger,
     sections_from_article,
@@ -1696,6 +1698,7 @@ def _points_for(
                     "created_at": stamp,
                     "source": meta["source"],
                     "active": bool(meta.get("active", True)),
+                    "text_hash": chunk_text_hash(text),
                 },
             }
         )
@@ -1903,8 +1906,28 @@ def _store_ready(
             upsert(install, flat)
         _remember_stored(getattr(work, "ledger", None), flat)
     last = len(staged) - 1
+    book = session.get_book() if session and len(staged) > 1 and hasattr(session, "get_book") else None
+    together = getattr(book, "note_articles", None)
+    tally = {"skipped": 0, "bad": 0} if callable(together) else None
     for index, (prepared, points) in enumerate(staged):
-        _count_article(work, session, prepared, len(points))
+        if tally is None:
+            _count_article(work, session, prepared, len(points))
+        else:
+            kind = article_outcome(
+                prepared.article.get("skip"),
+                already_stored=prepared.already_stored,
+                stored_chunks=len(points),
+            )
+            if kind != "indexed":
+                work.skipped += 1
+                if kind == "bad":
+                    work.bad += 1
+                    tally["bad"] += 1
+                else:
+                    tally["skipped"] += 1
+            if index == last and (tally["skipped"] or tally["bad"]):
+                together(tally["skipped"], tally["bad"])
+                _remember_zim_counts(session, work)
         # One inner document still records itself. A page slice is saved once.
         publish = bool(getattr(work, "document_mode", False)) or index == last
         _commit_article(work, seen, session, prepared.article, len(points), publish=publish)
@@ -1949,15 +1972,25 @@ def _remember_zim_counts(session, work: FileWork) -> None:
     )
 
 
-def _prepare_article(install: Install, work: FileWork, article: dict, seen: set[str]) -> PreparedArticle:
+def _prepare_article(
+    install: Install, work: FileWork, article: dict, seen: set[str], deferred: list | None = None
+) -> PreparedArticle:
+    """Turn one article into embed inputs.
+
+    With `deferred`, the duplicate lookup and the token counts are left for
+    `_settle_prepared`, which does them for a group of articles at once.
+    """
     if article.get("path") in seen:
-        return PreparedArticle(
+        stored = PreparedArticle(
             article=article,
             sections=[],
             inputs=[],
             section_for_input=[],
             already_stored=True,
         )
+        if deferred is not None:
+            deferred.append(stored)
+        return stored
     article = dict(article)
     drop_short = getattr(work, "kind", "") == "zim"
     sections = sections_from_article(article, drop_short_image=drop_short)
@@ -1968,10 +2001,17 @@ def _prepare_article(install: Install, work: FileWork, article: dict, seen: set[
         article["skip"] = "empty"
     plain = ""
     prints = getattr(work, "prints", None)
-    if not article.get("skip"):
+    # The fingerprint is computed once and used for both the check and the keep.
+    fast_prints = isinstance(prints, ArticlePrints)
+    mark = None
+    if not article.get("skip") and prints is not None:
         plain = article_plain(article)
+        if fast_prints and plain:
+            mark = long_fingerprint(plain)
         # HTML is first and is not compared with itself. A later copy is.
-        if prints is not None and getattr(work, "phase", "html") != "html" and prints.duplicate(plain):
+        if getattr(work, "phase", "html") != "html" and (
+            prints.duplicate_print(mark) if fast_prints else prints.duplicate(plain)
+        ):
             article["skip"] = "duplicate"
             article["sections"] = []
             article["text"] = ""
@@ -1980,6 +2020,7 @@ def _prepare_article(install: Install, work: FileWork, article: dict, seen: set[
         article["sections"] = []
         article["text"] = ""
     ledger = getattr(work, "ledger", None)
+    grouped = ledger is not None and callable(getattr(ledger, "seen_keys", None))
 
     def _keep(payload: str) -> bool:
         return not ledger.seen(payload)
@@ -1990,16 +2031,37 @@ def _prepare_article(install: Install, work: FileWork, article: dict, seen: set[
         article.get("_archive") or {},
         str(uuid.uuid4()),
         install.document_prefix or DOCUMENT_PREFIX,
-        keep_chunk=_keep if ledger is not None else None,
+        keep_chunk=_keep if ledger is not None and not grouped else None,
     )
     for section in prepared.sections:
         section.meta["active"] = work.point_active
     if prints is not None and not article.get("skip") and plain:
-        prints.keep(plain)
-    # Count while the article is read, so the later sort does not stop the card.
-    for text in prepared.inputs:
-        nomic_token_count(text)
+        if fast_prints:
+            prints.keep_print(mark)
+        else:
+            prints.keep(plain)
+    if deferred is not None:
+        deferred.append(prepared)
+        return prepared
+    _settle_prepared(work, [prepared])
     return prepared
+
+
+def _settle_prepared(work: FileWork, group: list[PreparedArticle]) -> None:
+    """Drop stored chunks from a group of articles with one ledger lookup."""
+    ledger = getattr(work, "ledger", None)
+    lookup = getattr(ledger, "seen_keys", None) if ledger is not None else None
+    if callable(lookup):
+        keyed = [[chunk_key(payload) for payload in prepared_payloads(item)] for item in group]
+        wanted = [key for keys in keyed for key in keys if key is not None]
+        found = lookup(wanted) if wanted else ()
+        if found:
+            for item, keys in zip(group, keyed):
+                drop_payloads(item, [key in found for key in keys])
+    # Count while the article is read, so the later sort does not stop the card.
+    for item in group:
+        for text in item.inputs:
+            nomic_token_count(text)
 
 
 def _load_point_active(install: Install, work: FileWork) -> None:
@@ -2097,6 +2159,31 @@ class _UpsertPipe:
             self.retire()
         finally:
             self._executor.shutdown(wait=True, cancel_futures=False)
+
+
+def _steady_of(pool):
+    """The controller of the steady pipeline, when this run has one."""
+    control = getattr(pool, "steady", None)
+    if control is not None and type(control).__module__ == "nomad_turbo.server_plan":
+        return control
+    return None
+
+
+def _enable_steady(pool, session, install, stop) -> None:
+    """Give this run the steady pipeline and its server plan.
+
+    Start reloads runtime, so these modules are reloaded after it. Otherwise
+    they would hold the exception classes of the previous Start.
+    """
+    import importlib
+
+    for name in ("embed_wire", "gpu_share", "pace", "server_plan", "steady"):
+        importlib.reload(importlib.import_module(f"nomad_turbo.{name}"))
+    from nomad_turbo.server_plan import enable
+
+    ask = getattr(session, "tune_auto", None) if session is not None else None
+    auto = bool(ask()) if callable(ask) else bool(getattr(install, "tune_auto", False))
+    enable(pool, _next_call_chunks(pool, session, install), stop, auto)
 
 
 def _after_batch(pool: EmbedPool, session: Session | None, install: Install) -> None:
@@ -2612,11 +2699,14 @@ def _index_zim(
     lines: queue.Queue = queue.Queue(maxsize=64)
     threading.Thread(target=_read_stdout, daemon=True).start()
     archive: dict = {}
+    barrier: dict = {"wait": None}
 
     def _pull(timeout: float):
         nonlocal archive
         deadline = time.monotonic() + timeout
-        while not stop.is_set() and not (retire is not None and retire.is_set()) and not (switch_check and switch_check()):
+        # The steady pipeline asks switch_check on its own thread.
+        leave = barrier.get("leave") or switch_check
+        while not stop.is_set() and not (retire is not None and retire.is_set()) and not (leave and leave()):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
@@ -2629,6 +2719,10 @@ def _index_zim(
             if not str(line).strip():
                 continue
             event = json.loads(line)
+            if event.get("type") in ("pass", "hold", "prefix") and barrier["wait"] is not None:
+                # Articles read ahead belong to the pass that is ending.
+                if not barrier["wait"]():
+                    return None
             if event.get("type") == "prefix":
                 note_cluster_prefix(work, event)
                 continue
@@ -2710,6 +2804,7 @@ def _index_zim(
                 return _EXTRACT_DONE
         return None
 
+    _pull.barrier = barrier
     try:
         outcome = _consume_articles(
             install, pool, work, stop, session, stored, _pull, retire, switch_check, on_idle
@@ -3323,6 +3418,12 @@ def _embed_width(
 
 def _consume_articles(install, pool, work, stop, session, seen, pull, retire=None, switch_check=None, on_idle=None) -> str:
     """Embed across articles. Checkpoint an article only after its points are stored."""
+    if _steady_of(pool) is not None:
+        import sys
+
+        from nomad_turbo import steady
+
+        return steady.consume(sys.modules[__name__], install, pool, work, stop, session, seen, pull, retire, switch_check, on_idle)
     feed = ArticleFeed()
     pipe = _UpsertPipe()
     embed_calls = ThreadPoolExecutor(max_workers=1, thread_name_prefix="turbo-embed-call")
@@ -3908,10 +4009,18 @@ def _index_text_bundle(
                 if reason:
                     raise RuntimeError(reason)
                 width = _next_call_chunks(pool, session, install)
+                steady = _steady_of(pool)
+                if steady is not None:
+                    import sys
+
+                    width = steady.width(pool, session, install, sys.modules[__name__])
                 chunk = inputs[offset : offset + width]
                 note_embed(True)
                 try:
-                    part = embed(pool.urls[0], install.embed_model, chunk)
+                    if steady is not None:
+                        part = steady.embed_list(pool.urls[0], chunk, width)
+                    else:
+                        part = embed(pool.urls[0], install.embed_model, chunk)
                 finally:
                     note_embed(False)
                 if len(part) != len(chunk):
@@ -3996,15 +4105,31 @@ def _index_text_bundle(
     return True
 
 
-def _finalize(install: Install, previous: str, files: list[FileWork]) -> bool:
+def _note_recover(progress, done: int, total: int, source: str, phase: str = "records") -> None:
+    """Tell a recovery progress window where the handoff is. A bad callback does not stop the handoff."""
+    if progress is None:
+        return
+    try:
+        progress({"done": done, "total": total, "file": source or "", "phase": phase})
+    except Exception:
+        log.exception("recover progress")
+
+
+def _finalize(install: Install, previous: str, files: list[FileWork], progress=None) -> bool:
     partial = False
+    pending = [work for work in files if not (work.removed or not work.touched or work.deferred)]
+    total = len(pending)
+    done = 0
     for work in files:
         if work.removed or not work.touched or work.deferred:
             continue
+        _note_recover(progress, done, total, work.source)
         if work.done:
             mark_indexed(install, work.source, work.chunks)
             for job_id, _offset in work.jobs:
                 queuectl(install, "remove", job_id)
+            done += 1
+            _note_recover(progress, done, total, work.source)
             continue
         partial = True
         if not _rules().stock_should_continue(previous):
@@ -4013,6 +4138,8 @@ def _finalize(install: Install, previous: str, files: list[FileWork]) -> bool:
             state = partial_row_state(ingest_states(install).get(work.source))
             if state == "pending_decision":
                 mark_pending(install, work.source, work.chunks)
+            done += 1
+            _note_recover(progress, done, total, work.source)
             continue
         keep, remove = continuation_keep(work.jobs)
         for job_id in remove:
@@ -4032,6 +4159,8 @@ def _finalize(install: Install, previous: str, files: list[FileWork]) -> bool:
         state = partial_row_state(ingest_states(install).get(work.source))
         if state == "pending_decision":
             mark_pending(install, work.source, work.chunks)
+        done += 1
+        _note_recover(progress, done, total, work.source)
     chosen = _rules().policy_after_stop(previous, partial)
     set_policy(install, chosen)
     if not _rules().stock_should_continue(previous):
@@ -4428,7 +4557,10 @@ def _next_work(install: Install, pool, session, batch: list[FileWork], stop: thr
     if measuring and index_now != work.source and pool is not None:
         _apply_measure_inventory(session, work)
         auto = bool(session.tune_auto()) if hasattr(session, "tune_auto") else False
-        apply_sample_batch(session, auto=auto, recommended=_recommended_chunks(pool))
+        steady = _steady_of(pool)
+        apply_sample_batch(
+            session, auto=auto, recommended=steady.tuner.size if steady is not None else _recommended_chunks(pool)
+        )
         arm = getattr(session, "arm_measure_clock", None)
         sample_started = arm() if callable(arm) else time.monotonic()
     return work, sample_started, armed, ""
@@ -5096,6 +5228,7 @@ def execute(
             per_slot_mib=install.per_slot_mib,
             cpu_count=os_cpu(),
         )
+        _enable_steady(pool, session, install, stop)
         _after_batch(pool, session, install)
         if session:
             session.set_phase("running")
@@ -5545,6 +5678,9 @@ def execute(
             disarm()
             gpu_ocr.stop()
         if pool is not None:
+            steady = _steady_of(pool)
+            if steady is not None:
+                steady.close()
             pool.stop_all()
             pool.publish(session)
         stop_ours()
@@ -5583,16 +5719,19 @@ def os_cpu() -> int:
     return os.cpu_count() or 1
 
 
-def recover_paused() -> bool:
+def recover_paused(progress=None) -> bool:
     """A dead turbo left the embed queue paused. Restore continuations and resume it.
 
     Returns False when a repair delete may still be running. The queue stays paused.
+    progress, when given, is called with done, total, file, and phase.
     """
+    _note_recover(progress, 0, 0, "", "checking")
     status_path = state_dir() / "status.json"
     if status_path.exists():
         try:
             if json.loads(status_path.read_text()).get("repair_hold"):
                 log.warning("a repair delete may still be running in Qdrant. The embed queue stays paused.")
+                _note_recover(progress, 0, 0, "", "repair_hold")
                 return False
         except json.JSONDecodeError:
             pass
@@ -5627,12 +5766,14 @@ def recover_paused() -> bool:
             )
     saved = state_dir() / "policy"
     previous = saved.read_text().strip() if saved.exists() else "Manual"
+    _note_recover(progress, 0, len(files), "", "records")
     if files:
-        _finalize(install, previous, files)
+        _finalize(install, previous, files, progress=progress)
     else:
         from nomad_turbo.store import set_policy
 
         set_policy(install, previous if previous in ("Manual", "Always") else "Manual")
+    _note_recover(progress, len(files), len(files), "", "resume")
     stop_ours()
     queuectl(install, "resume")
     _status(phase="off", paused_queue=False, slots=0, repair_hold=False)

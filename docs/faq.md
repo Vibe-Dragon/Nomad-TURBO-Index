@@ -14,11 +14,21 @@ Stock Project NOMAD does not ship this. Turbo is a side tool that runs next to a
 
 ### Will it change my NOMAD containers?
 
-Turbo does not edit compose and does not copy itself into the admin image. It starts one extra container, `nomad-turbo-embed`, and that is the only container it removes. The admin, Redis, MySQL, Qdrant, and Ollama containers stay up.
+Turbo does not edit compose and does not copy itself into the admin image. It starts one extra container, `nomad-turbo-embed`, and that is the only container it removes. The admin, Redis, MySQL, Qdrant, and Ollama containers stay up. The one exception is the optional library search switch below.
+
+### Can chat search my library when NOMAD uses a remote AI server?
+
+Yes. NOMAD sends chat and library search to the same address, and most remote servers do not have the `nomic-embed-text` model the library was indexed with. On **Models**, turn on **Library search with a remote AI server**. It works with servers that speak the OpenAI or Ollama API, over HTTP or HTTPS, including addresses with a path or a trailing `/v1`.
+
+Turning it on starts NOMAD's local Ollama and a small container named `nomad-turbo-search`. Turbo saves your server's address, runs a test search, points NOMAD at that container, and restarts NOMAD. If the test fails, nothing is changed. Chat goes to your server and library search goes to local Ollama. The container keeps running when Turbo is closed and comes back after a reboot. While it is on, NOMAD's remote AI setting shows `http://nomad-turbo-search:8080`. Turning it off puts your address back, restarts NOMAD, and removes the container. Local Ollama is left running.
+
+While the switch is on, Turbo also tells NOMAD which models accept images, using what the server reports. A server that reports nothing keeps NOMAD's usual notice.
+
+You need NOMAD's local Ollama container with `nomic-embed-text` installed. Services that require an API key do not work, because NOMAD has no setting for one. Turn the switch off before you uninstall Turbo. If Turbo is already gone, enter your server's address again in NOMAD's AI settings and run `docker rm -f nomad-turbo-search`.
 
 ### Will installing it, or opening the window, start indexing or delete my library?
 
-Installing the `.deb` does not start indexing and does not delete stored points, ZIM files, or uploads. Opening the window scans the library list. The icon does not start or stop a run.
+Installing the `.deb` does not start indexing and does not delete stored points, ZIM files, or uploads. Opening the window scans the library list. With **Stay on** on, that open also starts a session and keeps it watching, even when nothing is waiting to be indexed. The icon does not stop a run.
 
 ### Can this mess up my knowledge index?
 
@@ -38,7 +48,13 @@ A GPU is used when the machine has one. With no GPU, the call size comes from sy
 
 ### What does the chunk count do?
 
-The field is how many chunks the next embed call sends. **Recommended** sets it to the safe call detected from the memory and CPU of the computer running Turbo. That is a start, not a maximum. Typing a number changes the next call. The call already running is left alone. One embed server stays up. A larger count does not change GPU clocks. A saved percent from an older version opens as the chunk count that percent meant. **Auto** follows finished embed calls. It raises the count while a larger count is still faster, and a tie does not force another climb. It can go above the old top. It steps down when a larger count is clearly slower, or the call fails. A brief slow patch that the next calls do not repeat is left alone. Article length does not move the count, and a pace from another article length is not used. Another publication's pace is not a verdict.
+The field is how many chunks the next embed call sends. **Recommended** sets it to the safe call detected from the memory and CPU of the computer running Turbo. That is a start, not a maximum. Typing a number changes the next call. The call already running is left alone. One embed server stays up. A larger count does not change GPU clocks. A saved percent from an older version opens as the chunk count that percent meant. Long chunks may go in smaller groups than that count, because some embed servers are slower when many long chunks run together. Turbo measures that once on the computer running Turbo and remembers it. One call carries at most 1024 chunks.
+
+**Auto** follows finished embed calls. It tries a nearby count, larger or smaller, between two stretches at the current count. It moves only when that count was clearly faster than both, and a tie stays put. After it settles it waits several minutes before looking again. It can go above the old top, up to 512 chunks on a GPU and 64 on a CPU. It steps down when the call fails. Only time when the embed server had work waiting is counted. A pace from another article length is not used. Another publication's pace is not a verdict.
+
+### Can I use the GPU for something else while Turbo indexes?
+
+Yes. Turbo keeps its embed server small and picks a smaller one when little video memory is free. When another program starts computing on the same card, such as a chat model answering, Turbo slows to about a third of its pace. About twelve seconds after that program goes quiet, Turbo returns to full speed. A model that is loaded and idle does not slow indexing. This needs an NVIDIA driver that reports activity per program. If the card runs nearly out of memory, or the embed server fails, Turbo restarts it in a smaller shape.
 
 ### Will this stay current when I update NOMAD?
 

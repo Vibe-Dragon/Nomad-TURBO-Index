@@ -206,6 +206,29 @@ def _models_dir(info: dict) -> str:
     raise DiscoverError("could not find the Ollama models directory from its mounts")
 
 
+def _is_ollama(info: dict) -> bool:
+    image = _image(info)
+    return "ollama/ollama" in image or image.startswith("ollama")
+
+
+def _stopped_ollama(network: str) -> dict | None:
+    """NOMAD stops its Ollama container when a remote AI server is set up.
+
+    That stopped container still holds the models, so it counts.
+    """
+    try:
+        ids = _run(["docker", "ps", "-aq", "--filter", "status=exited", "--filter", "status=created"]).split()
+        infos = json.loads(_run(["docker", "inspect", *ids])) if ids else []
+    except (DiscoverError, ValueError):
+        return None
+    for info in infos:
+        if not _is_ollama(info) or _name(info).startswith("nomad-turbo-"):
+            continue
+        if network in ((info.get("NetworkSettings") or {}).get("Networks") or {}):
+            return info
+    return None
+
+
 def discover() -> Install:
     infos = _containers()
     admins = [info for info in infos if _is_admin(info)]
@@ -222,7 +245,9 @@ def discover() -> Install:
     redis = next((info for info in infos if on_network(info) and _image(info).startswith("redis")), None)
     mysql = next((info for info in infos if on_network(info) and (_image(info).startswith("mysql") or _image(info).startswith("mariadb"))), None)
     qdrant = next((info for info in infos if "qdrant" in _image(info)), None)
-    ollama = next((info for info in infos if "ollama/ollama" in _image(info) or _image(info).startswith("ollama")), None)
+    ollama = next((info for info in infos if _is_ollama(info)), None)
+    if ollama is None or _name(ollama).startswith("nomad-turbo-"):
+        ollama = _stopped_ollama(network) or ollama
     if redis is None or mysql is None or qdrant is None or ollama is None:
         missing = [
             label

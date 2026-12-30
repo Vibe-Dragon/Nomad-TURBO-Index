@@ -7,7 +7,13 @@ import time
 import unittest
 from pathlib import Path
 
-from nomad_turbo.decisions import article_outcome, hand_back_when_idle, nomad_embed_guard, repeat_failure
+from nomad_turbo.decisions import (
+    article_outcome,
+    hand_back_when_idle,
+    nomad_embed_guard,
+    repeat_failure,
+    stay_on_opens_session,
+)
 from nomad_turbo.catalog import (
     catalog_state,
     origin_for,
@@ -68,6 +74,23 @@ class IdleTest(unittest.TestCase):
 
     def test_stay_on_keeps_turbo_in_control(self):
         self.assertFalse(hand_back_when_idle(keep_control=True, downloads_pending=False))
+
+    def test_stay_on_starts_a_session_when_the_window_opens(self):
+        ready = dict(
+            keep_control=True,
+            armed=True,
+            rows_ready=True,
+            qdrant_ready=True,
+            scanning=False,
+            work_alive=False,
+            repair_hold=False,
+        )
+        self.assertTrue(stay_on_opens_session(**ready))
+        self.assertFalse(stay_on_opens_session(**{**ready, "keep_control": False}))
+        self.assertFalse(stay_on_opens_session(**{**ready, "armed": False}))
+        self.assertFalse(stay_on_opens_session(**{**ready, "qdrant_ready": False}))
+        self.assertFalse(stay_on_opens_session(**{**ready, "work_alive": True}))
+        self.assertFalse(stay_on_opens_session(**{**ready, "repair_hold": True}))
 
     def test_a_download_holds_the_queue_open(self):
         self.assertFalse(hand_back_when_idle(keep_control=False, downloads_pending=True))
@@ -1584,8 +1607,8 @@ class AboutAndLayoutTest(unittest.TestCase):
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         window = (ROOT / "nomad_turbo" / "window.py").read_text(encoding="utf-8")
         self.assertEqual(facts["version"], __version__)
-        self.assertEqual(TESTED_NOMAD_VERSION, "1.35.3")
-        self.assertGreater(tuple(int(part) for part in __version__.split(".")), (1, 3, 3))
+        self.assertEqual(TESTED_NOMAD_VERSION, "1.37.0")
+        self.assertGreater(tuple(int(part) for part in __version__.split(".")), (1, 3, 4))
         self.assertIn(f"Project NOMAD {TESTED_NOMAD_VERSION}", facts["tested"])
         self.assertIn(f"tested with Project NOMAD {TESTED_NOMAD_VERSION}", readme)
         self.assertIn("docs/faq.md", readme)
@@ -1616,8 +1639,8 @@ class AboutAndLayoutTest(unittest.TestCase):
         ):
             self.assertNotIn(banned, headings)
         comparison = (ROOT / "docs" / "vs-stock.md").read_text(encoding="utf-8")
-        self.assertIn("Project NOMAD 1.35.3", comparison)
-        self.assertIn("ghcr.io/crosstalk-solutions/project-nomad:v1.35.3", comparison)
+        self.assertIn("Project NOMAD 1.37.0", comparison)
+        self.assertIn("ghcr.io/crosstalk-solutions/project-nomad:v1.37.0", comparison)
         self.assertIn("dirent-cursor batch seek", comparison)
         self.assertIn("resumeAtDirent", comparison)
         self.assertIn("iterByPath().offset", comparison)
@@ -1650,9 +1673,14 @@ class AboutAndLayoutTest(unittest.TestCase):
         released_headings = [line[3:].strip() for line in changelog.splitlines() if line.startswith("## ")]
         self.assertEqual(released_headings[0], __version__)
         notes = changelog.split(f"## {__version__}", 1)[1].split("\n## ", 1)[0]
-        self.assertIn("Queue", notes)
-        self.assertIn("Statistics", notes)
-        self.assertIn("Project NOMAD 1.35.3", notes)
+        self.assertIn("embed server", notes)
+        self.assertIn("GPU", notes)
+        self.assertIn("Auto", notes)
+        self.assertIn("Project NOMAD 1.37.0", notes)
+        released_134 = changelog.split("## 1.3.4", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("Queue", released_134)
+        self.assertIn("Statistics", released_134)
+        self.assertIn("Project NOMAD 1.35.3", released_134)
         released_133 = changelog.split("## 1.3.3", 1)[1].split("\n## ", 1)[0]
         self.assertIn("Models", released_133)
         self.assertIn("dirent", released_133)
@@ -1710,7 +1738,8 @@ class AboutAndLayoutTest(unittest.TestCase):
         previous_notes = changelog.split("## 1.1.4", 1)[1].split("\n## ", 1)[0]
         self.assertIn("Auto", previous_notes)
         self.assertIn("finished embed calls", previous_notes)
-        self.assertLess(changelog.index(f"## {__version__}"), changelog.index("## 1.3.3"))
+        self.assertLess(changelog.index(f"## {__version__}"), changelog.index("## 1.3.4"))
+        self.assertLess(changelog.index("## 1.3.4"), changelog.index("## 1.3.3"))
         self.assertLess(changelog.index("## 1.3.3"), changelog.index("## 1.3.2"))
         self.assertLess(changelog.index("## 1.3.2"), changelog.index("## 1.3.1"))
         self.assertLess(changelog.index("## 1.3.1"), changelog.index("## 1.3.0"))

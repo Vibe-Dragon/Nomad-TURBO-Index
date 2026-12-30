@@ -293,23 +293,22 @@ TIPS: dict[str, str] = {
         "That count is a start, not a maximum."
     ),
     "tune": (
-        "Shows what the last full embed calls say about this batch size. "
-        "It follows how many pieces per second those calls finish. "
-        "It keeps a pace for each kind of content. "
-        "One page length is not its own pace. "
+        "Shows what recent embed calls say about this batch size. "
+        "It follows how many pieces per second those calls finish while the embed server has work waiting. "
+        "It compares paces only on the same kind of content and the same page length. "
         "It does not guess from the card. "
         "A segment rewrite is not something a larger batch will speed up. "
         "A segment is one part of the index on disk."
     ),
     "tune_auto": (
-        "Moves the chunk count while a larger count is still faster. "
+        "Moves the chunk count up or down when a nearby count is clearly faster. "
         "A chunk is one piece of text from a page. "
-        "It steps down when a larger count is clearly slower, the embed server fails the call, or free card memory is low. "
-        "A brief slow patch that later calls do not repeat is left alone. "
-        "Article length does not move the count. "
+        "It tries that count between two stretches at the current one, and a tie stays put. "
+        "After it settles, it waits a while before looking again. "
+        "It steps down when the embed server fails the call, and does not climb while free card memory is low. "
         "A pace from another article length is not used. "
         "Another publication's pace is not a verdict. "
-        "Auto can go above the old top. "
+        "Auto can go above the old top, up to 512 chunks on a GPU. "
         "One embed server stays up. "
         "A call already running is left alone."
     ),
@@ -322,6 +321,7 @@ TIPS: dict[str, str] = {
     ),
     "keep": (
         "Stay on after the last file, and index new files as they arrive. "
+        "Opening the window starts a session while this is on, even when the queue is empty. "
         "An ingest policy is the stored-file record rule NOMAD was using. "
         "Off returns that ingest policy to the value found at Start. "
         "When the run started on Manual, stock NOMAD does not start embedding. "
@@ -610,10 +610,10 @@ TIPS: dict[str, str] = {
     ),
     "models_list": (
         "Picks the model to look at. "
-        "The list follows the Order numbers. "
-        "A smaller number is higher. "
-        "Models people can choose come first. "
-        "Hidden models, the tasks helper, and the benchmark sit at the bottom, still in their own number order."
+        "The list follows the order set with Change order. "
+        "The top model there is first here. "
+        "Hidden models, the tasks helper, and the benchmark stay in that order on this page. "
+        "They stay out of the assistant menu."
     ),
     "models_refresh": (
         "Reads the installed models again. "
@@ -645,12 +645,13 @@ TIPS: dict[str, str] = {
         "The tasks helper and the benchmark stay off the assistant menu either way."
     ),
     "models_order": (
-        "Sets where this model sits in the list. "
-        "A smaller number is higher. "
-        "1 is the first model people see. "
-        "The assistant menu uses the same numbers. "
+        "Opens every model on this page. "
+        "Drag a row up or down. "
+        "The top row is first. "
+        "The assistant menu uses that same order. "
         "Hidden models, the tasks helper, and the benchmark stay out of that menu. "
-        "On this page they sit at the bottom, still in their own number order."
+        "On this page they sit where you leave them. "
+        "Save on one model does not change this order."
     ),
     "models_chat": (
         "Marks this as a model people talk to. "
@@ -720,7 +721,6 @@ TIPS: dict[str, str] = {
         "Sets how much of the conversation this model holds at once. "
         "A bigger number remembers more of the chat and the library. "
         "It also uses more of the card, so a long chat can get slower or fail to load. "
-        "Three limits apply, and the smallest one wins. "
         "The model has its own maximum. "
         "NOMAD has a cap, shown in the sentence. "
         "This page leaves that cap alone. "
@@ -731,7 +731,10 @@ TIPS: dict[str, str] = {
         "Auto lets NOMAD pick. "
         "A number is saved on the model. "
         "A number already saved above the fit can still appear in the list. "
-        "NOMAD uses the smaller one. "
+        "Save tells chat to use that number, even when the weight file looks too big. "
+        "Auto lets chat size it from the file again. "
+        "A NOMAD update forgets that instruction. "
+        "Save once more, and chat closes for a few seconds while it is put back. "
         "A quiet card is unused conversation room. "
         "The room is taken when the chat fills up."
     ),
@@ -800,7 +803,8 @@ TIPS: dict[str, str] = {
         "Empty leaves the current name in place."
     ),
     "models_save": (
-        "Writes the menu name, the order, Show, thinking, and the job. "
+        "Writes the menu name, Show, thinking, and the job. "
+        "The order is the Change order window. "
         "Context, temperature, top p, top k, and min p are written when you changed them. "
         "Those wait while indexing is running. "
         "The menu name can still be saved. "
@@ -821,8 +825,8 @@ TIPS: dict[str, str] = {
         "This waits while indexing is running."
     ),
     "models_install": (
-        "Adds a model from a library tag or from a weight file on this computer. "
-        "Use a library tag to download one Ollama already knows, or pick a weight file from this computer. "
+        "Adds a model from a library tag or from weight files on this computer. "
+        "Use a library tag to download one Ollama already knows, or add one or more weight files from this computer. "
         "Fill in one of those. "
         "A library tag can update a model you already have. "
         "A file from disk needs a new name. "
@@ -836,14 +840,19 @@ TIPS: dict[str, str] = {
         "Leave this empty when the model is a file on disk."
     ),
     "models_gguf": (
-        "Picks the weight file on this computer. "
+        "Adds the weight files for one model. "
         "A GGUF file is the packed weights the model runs. "
-        "Pick the file, or type its path. "
+        "Add one file, or every piece of a split model, or an extra table that belongs with those weights. "
+        "Each file keeps the name it was published with. "
+        "The picture file stays in the projector box. "
         "Fill this in or a library tag, one of them. "
         "A file from disk needs a new name that is not already installed."
     ),
     "models_gguf_browse": (
-        "Picks the GGUF weight file from this computer. "
+        "Adds one or more GGUF weight files from this computer. "
+        "A split model needs every piece. "
+        "Add can be used again for a file in another folder. "
+        "Remove drops the selected file. "
         "A GGUF file is the packed weights the model runs."
     ),
     "models_projector": (
@@ -878,6 +887,17 @@ TIPS: dict[str, str] = {
         "Names the small model indexing uses to turn pages into search data. "
         "It is not a chat model, so it is kept out of the list. "
         "Replacing it would make the knowledge base that is already stored stop matching."
+    ),
+    "models_remote_search": (
+        "Lets chat search your library while NOMAD talks to another AI server, such as LM Studio. "
+        "On, answers can use your library and name their sources. "
+        "Chat still comes from that server. "
+        "Turbo also tells NOMAD which models read pictures, when the server reports it. "
+        "The cost is that local Ollama stays running and the small search model uses some memory. "
+        "Off, NOMAD talks to that server directly again. "
+        "Switching restarts NOMAD for a few seconds. "
+        "The switch is greyed out until a remote AI server is set up in NOMAD. "
+        "Servers that need an API key do not work, because NOMAD has no place to enter one."
     ),
 }
 
@@ -1014,6 +1034,7 @@ SURFACE_TIPS: dict[str, tuple[str, ...]] = {
         "models_new_name",
         "models_fork",
         "models_embed",
+        "models_remote_search",
     ),
     "queue": (
         "queue",

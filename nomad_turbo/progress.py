@@ -623,6 +623,24 @@ class ProgressBook:
             except OSError:
                 pass
 
+    def note_articles(self, skipped: int, bad: int) -> None:
+        """Count a slice of pages that were not stored, and save the totals once."""
+        skipped, bad = max(0, int(skipped)), max(0, int(bad))
+        if not skipped and not bad:
+            return
+        with self._lock:
+            self.bad += bad
+            self.skipped += skipped + bad
+            counts = self._run_counts
+        if counts is not None:
+            counts.bad += bad
+            counts.skipped += skipped + bad
+            counts.saved_at = time.time()
+            try:
+                counts.save()
+            except OSError:
+                pass
+
     def bind_run_counts(self, counts) -> None:
         """Use the saved skipped and bad totals. Later notes update that file."""
         with self._lock:

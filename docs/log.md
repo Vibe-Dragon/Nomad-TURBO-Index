@@ -48,11 +48,17 @@ Pressing the button writes `Optimize stuck segments: checking.` Then one of `ref
 
 ### The embed server is not ready
 
-Before Start, the count beside **Recommended** says `0 embed servers`. After Start, Turbo waits while `llama-server` loads the model. New waits are logged as `embedder not ready yet: ...`. That wait is about three minutes. The count then says `1 embed server`.
+Before Start, the count beside **Recommended** says `0 embed servers`. After Start, Turbo waits up to about three minutes while `llama-server` loads the model. The count then says `1 embed server`.
 
-`<n> chunks per call` is the size of the next embed call. `embed batch:` is Auto, or the recommendation, saying why the count moved. `embed sequences <n>, <tokens> tokens each` means that one server added or dropped a second sequence. Each sequence keeps 2048 tokens. `long calls were slower with 2 sequences, staying at 1` means it went back to one sequence.
+`<n> chunks per call` is the size of the next embed call. `embed batch:` is Auto, or the recommendation, saying why the count moved. `<n> sequences of 2048 tokens` is how many chunks that server can run side by side.
 
-A call that gets HTTP 408, 429, 500, 502, 503, or 504 is logged as `embedder call failed (HTTP 503: ...). Trying again.` The code in the message is the code that came back. Turbo tries that call up to three times. The error that remains is `embedder HTTP 503: ...`. The file is then tried once more from the same article. A second failure at that article is `file failed`.
+`measuring how many chunks the embed server should run at once. This happens once.` is followed by `chunks at once, shortest to longest: ...`. The result is kept in `embed-plan.json` in the state folder. Delete that file to measure again.
+
+`<program> is using the GPU. Turbo is slowing down to share it.` and `the GPU is free again. Turbo is back to full speed.` mark the time another program was computing on the same card.
+
+`the embed server failed (...). Starting it again.` and `video memory is nearly full. Restarting the embed server in a smaller shape.` mean the server was replaced by a smaller one and the unfinished chunks were sent again.
+
+A call that gets HTTP 408, 429, 500, 502, 503, or 504 is logged as `embedder call failed (HTTP 503: ...). Trying again.` The code in the message is the code that came back. Turbo tries that call up to three times. The error that remains is `embedder HTTP 503: ...`. Turbo restarts the embed server up to three times. If that does not help, the file is tried once more from the same article. A second failure at that article is `file failed`.
 
 HTTP 400 is one input the embedder refused, not a dead server. The log says `cutting one chunk of <file> (<path>) in half so it fits the embedder. It was <n> tokens and the limit is <limit>.` Turbo cuts that piece and keeps the text. The article is not skipped. If that one chunk is still refused after it can no longer be cut, the log says `skipping one chunk of <file> (<path>) the embedder rejected`. That chunk counts as bad. The rest of the file continues.
 

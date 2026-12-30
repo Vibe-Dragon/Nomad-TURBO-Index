@@ -184,6 +184,8 @@ class EmbedPool:
         The choice stays for the run. A new file does not reload the server.
         The source names the file the call came from.
         """
+        if getattr(self, "steady", None) is not None:
+            return
         self.pace.begin_file(source)
         self.pace.note(self.sequences, mean_tokens, chunks, seconds)
         if stop is not None and getattr(stop, "is_set", lambda: False)():
@@ -238,6 +240,10 @@ class EmbedPool:
             raise last
 
     def _start_one(self) -> None:
+        steady = getattr(self, "steady", None)
+        if steady is not None:
+            steady.start_server(self)
+            return
         url, name = start_embedder(
             self.install,
             1,

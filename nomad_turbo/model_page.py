@@ -1,7 +1,8 @@
 """The Models page. The window stays thin. Decisions live in chat_models.
 
 Install, test, and delete wait while indexing is running. A menu name,
-the order, the thinking default, and the job can still be saved.
+the thinking default, and the job can still be saved. The order is the
+Change order window, and that can be saved while indexing is running too.
 """
 
 from __future__ import annotations
@@ -23,6 +24,8 @@ from nomad_turbo.chat_models import (
     MenuPatchError,
     OllamaError,
     action_block,
+    busy_reason,
+    apply_menu_order,
     assign_job,
     bytes_needed,
     catalog_path,
@@ -30,6 +33,7 @@ from nomad_turbo.chat_models import (
     chat_payload,
     clean_label,
     clean_token,
+    CONTEXT_LADDER,
     context_advice,
     context_sentence,
     blob_dest,
@@ -44,6 +48,7 @@ from nomad_turbo.chat_models import (
     in_use_sentence,
     kv_bytes_for,
     largest_nvidia_mib,
+    menu_place,
     merge_live,
     next_chat_model,
     parse_parameter_billions,
@@ -65,6 +70,15 @@ from nomad_turbo.chat_models import (
     space_error,
     sum_manifest_bytes,
     write_catalog,
+)
+from nomad_turbo.discover import state_dir
+from nomad_turbo import remote_search
+from nomad_turbo.context_patch import (
+    ContextPatchError,
+    apply_saved_context,
+    overrides_path,
+    read_overrides,
+    service_kind,
 )
 from nomad_turbo.tips import TIPS
 
@@ -97,6 +111,13 @@ class ModelPage:
         self._cap = ""
         self._vram = None
         self._index_wait = None
+        self._context_reader = True
+        self._context_restart = False
+        self._context_kind = "reader"
+        self._search = remote_search.Status()
+        self._search_live = False
+        self._search_reading = False
+        self._search_error = ""
         self.widget = self._build()
 
     def _build(self):
@@ -122,6 +143,17 @@ class ModelPage:
         embed = getattr(self.install, "embed_model", "nomic-embed-text:v1.5")
         self.embed_label = self._wrapped(f"Indexing uses {embed}. It is not in this list.", TIPS["models_embed"])
         inner.pack_start(self.embed_label, False, False, 0)
+        self.search_switch = gtk.Switch()
+        self.search_switch.set_valign(gtk.Align.CENTER)
+        self.search_switch.set_tooltip_text(TIPS["models_remote_search"])
+        self.search_switch.connect("state-set", self.on_remote_search)
+        self.search_label = gtk.Label(label="Library search with a remote AI server")
+        self.search_label.set_xalign(0)
+        self.search_label.set_tooltip_text(TIPS["models_remote_search"])
+        inner.pack_start(self._row(self.search_switch, self.search_label), False, False, 0)
+        self.search_note = self._note(TIPS["models_remote_search"])
+        inner.pack_start(self.search_note, False, False, 0)
+        self._paint_remote_search()
 
         chosen = gtk.Box(orientation=gtk.Orientation.VERTICAL, spacing=6)
         chosen.set_hexpand(True)
@@ -147,9 +179,11 @@ class ModelPage:
         self.name_entry = self._entry(24, TIPS["models_name"])
         self.show_check = gtk.CheckButton(label="Show in menu")
         self.show_check.set_tooltip_text(TIPS["models_show"])
-        self.order_entry = self._entry(4, TIPS["models_order"], expand=False)
+        self.order_button = gtk.Button(label="Change order")
+        self.order_button.set_tooltip_text(TIPS["models_order"])
+        self.order_button.connect("clicked", self.on_order)
         chosen.pack_start(self._caption_row("Menu name", self.name_entry, TIPS["models_name"]), False, False, 0)
-        chosen.pack_start(self._row(self.show_check, self._order_box()), False, False, 0)
+        chosen.pack_start(self._row(self.show_check, self.order_button), False, False, 0)
 
         self.job_chat = gtk.RadioButton.new_with_label_from_widget(None, "Chat")
         self.job_tasks = gtk.RadioButton.new_with_label_from_widget(self.job_chat, "Tasks")
@@ -253,12 +287,28 @@ class ModelPage:
         self.tag_entry = self._entry(24, TIPS["models_tag"])
         self.tag_entry.connect("changed", self.on_install_changed)
         install.pack_start(self._caption_row("Library tag", self.tag_entry, TIPS["models_tag"]), False, False, 0)
-        self.gguf_entry = self._entry(24, TIPS["models_gguf"])
-        self.gguf_entry.connect("changed", self.on_install_changed)
-        self.gguf_browse = gtk.Button(label="Browse")
-        self.gguf_browse.set_tooltip_text(TIPS["models_gguf_browse"])
-        self.gguf_browse.connect("clicked", self.on_browse, self.gguf_entry)
-        install.pack_start(self._caption_row("GGUF", self.gguf_entry, TIPS["models_gguf"], self.gguf_browse), False, False, 0)
+        self.gguf_store = gtk.ListStore(str, str)
+        self.gguf_tree = gtk.TreeView(model=self.gguf_store)
+        self.gguf_tree.set_headers_visible(False)
+        self.gguf_tree.set_tooltip_column(0)
+        self.gguf_tree.get_selection().set_mode(gtk.SelectionMode.MULTIPLE)
+        self._ellipsize_column(self.gguf_tree, "File", 1)
+        gguf_scroll = gtk.ScrolledWindow()
+        gguf_scroll.set_policy(gtk.PolicyType.AUTOMATIC, gtk.PolicyType.AUTOMATIC)
+        gguf_scroll.set_shadow_type(gtk.ShadowType.IN)
+        gguf_scroll.set_size_request(-1, 96)
+        gguf_scroll.add(self.gguf_tree)
+        self.gguf_add = gtk.Button(label="Add")
+        self.gguf_add.set_tooltip_text(TIPS["models_gguf_browse"])
+        self.gguf_add.connect("clicked", self.on_add_gguf)
+        self.gguf_remove = gtk.Button(label="Remove")
+        self.gguf_remove.set_tooltip_text(TIPS["models_gguf_browse"])
+        self.gguf_remove.connect("clicked", self.on_remove_gguf)
+        gguf_files = gtk.Box(orientation=gtk.Orientation.VERTICAL, spacing=4)
+        gguf_files.set_hexpand(True)
+        gguf_files.pack_start(gguf_scroll, True, True, 0)
+        gguf_files.pack_start(self._row(self.gguf_add, self.gguf_remove), False, False, 0)
+        install.pack_start(self._caption_row("GGUF", gguf_files, TIPS["models_gguf"]), False, False, 0)
         self.mmproj_entry = self._entry(24, TIPS["models_projector"])
         self.mmproj_entry.connect("changed", self.on_install_changed)
         self.mmproj_browse = gtk.Button(label="Browse")
@@ -300,8 +350,21 @@ class ModelPage:
         page.pack_start(scroll, True, True, 0)
         return page
 
-    def _order_box(self):
-        return self._caption_row("Order", self.order_entry, TIPS["models_order"])
+    def _ellipsize_column(self, tree, title: str, text_column: int):
+        try:
+            import gi
+
+            gi.require_version("Pango", "1.0")
+            from gi.repository import Pango
+
+            cell = self.gtk.CellRendererText()
+            cell.set_property("ellipsize", Pango.EllipsizeMode.MIDDLE)
+        except Exception:
+            cell = self.gtk.CellRendererText()
+        column = self.gtk.TreeViewColumn(title, cell, text=text_column)
+        column.set_expand(True)
+        tree.append_column(column)
+        return column
 
     def _linked(self, *children):
         """One segmented control, the same shape as the other either/or buttons."""
@@ -513,6 +576,9 @@ class ModelPage:
         combo.set_size_request(260, -1)
 
     def repair_menu_async(self) -> None:
+        # Only a real open reads NOMAD's AI address. Test windows skip this.
+        self._search_live = True
+        self._read_remote_search()
         threading.Thread(target=self._repair_menu, name="nomad-turbo-models-menu", daemon=True).start()
 
     def _repair_menu(self) -> None:
@@ -521,6 +587,9 @@ class ModelPage:
         except Exception as exc:
             log.exception("chat menu")
             note = str(exc)
+        else:
+            if note and note != "The chat menu was updated. Refresh the assistant page to see it.":
+                log.info("%s", note)
         self.glib.idle_add(self._repair_done, note)
 
     def _repair_done(self, note: str) -> bool:
@@ -532,10 +601,123 @@ class ModelPage:
         if stack.get_visible_child_name() != "models":
             return
         self._paint_index_note()
+        self._paint_remote_search()
+        self._read_remote_search()
         if not self._loaded and not self._busy:
             self._begin_load()
 
+    def _read_remote_search(self) -> None:
+        """Read the switch on its own thread. The model list fails while Ollama is stopped."""
+        if not self._search_live or self._search_reading:
+            return
+        self._search_reading = True
+        threading.Thread(target=self._fetch_remote_search, name="nomad-turbo-search", daemon=True).start()
+
+    def _fetch_remote_search(self) -> None:
+        status, error = self._remote_search_status()
+        self.glib.idle_add(self._got_remote_search, status, error)
+
+    def _remote_search_status(self):
+        try:
+            return remote_search.read_status(self.install, state_dir()), ""
+        except Exception as exc:
+            log.exception("remote search status")
+            return remote_search.Status(), f"NOMAD's AI address could not be read. {exc}"
+
+    def _got_remote_search(self, status, error: str) -> bool:
+        self._search_reading = False
+        self._search, self._search_error = status, error
+        self._paint_remote_search()
+        return False
+
+    def on_remote_search(self, _switch, state) -> bool:
+        """Turn the route on or off. The switch moves after that finishes."""
+        if self._guard:
+            return False
+        # GTK keeps the knob where it was clicked. Put it back, and ask from
+        # outside this handler. The knob moves once the change has finished.
+        self.glib.idle_add(self._ask_remote_search, bool(state))
+        return True
+
+    def _ask_remote_search(self, on: bool) -> bool:
+        self._paint_remote_search()
+        if self._busy or not self._search.available or self._index_wait or on == self._search.on:
+            return False
+        if self._search.legacy or self._confirm_remote_search(on):
+            self._start_remote_search(on)
+        return False
+
+    def _confirm_remote_search(self, on: bool) -> bool:
+        gtk = self.gtk
+        dialog = gtk.MessageDialog(
+            transient_for=self.parent,
+            modal=True,
+            destroy_with_parent=True,
+            message_type=gtk.MessageType.QUESTION,
+            buttons=gtk.ButtonsType.NONE,
+            text="Turn library search on?" if on else "Turn library search off?",
+        )
+        server = self._search.shown() or "your remote AI server"
+        if on:
+            detail = (
+                f"Chat stays on {server}. Library search uses the local search model. "
+                "NOMAD will show Turbo's address in its remote AI setting."
+            )
+        else:
+            detail = f"NOMAD goes back to using {server} directly."
+        dialog.format_secondary_text(detail + " This restarts NOMAD and closes chat for a few seconds.")
+        dialog.add_button("Cancel", gtk.ResponseType.CANCEL)
+        dialog.add_button("Turn on" if on else "Turn off", gtk.ResponseType.OK)
+        response = dialog.run()
+        dialog.destroy()
+        return response == gtk.ResponseType.OK
+
+    def _start_remote_search(self, on: bool) -> None:
+        self._start(
+            "Turning library search on…" if on else "Turning library search off…",
+            lambda report: self._set_remote_search(on, report),
+        )
+
+    def _set_remote_search(self, on: bool, report) -> dict:
+        try:
+            note = remote_search.set_enabled(self.install, state_dir(), on, lambda text: report(text, None))
+        except Exception as exc:
+            log.exception("remote search")
+            note = str(exc)
+        status, error = self._remote_search_status()
+        return {"kind": "search", "note": note, "search": status, "error": error}
+
+    def _paint_remote_search(self) -> None:
+        status = self._search
+        waiting = bool(self._index_wait) and status.available
+        self.search_switch.set_sensitive(status.available and not self._busy and not waiting)
+        self.search_label.set_sensitive(status.available)
+        tip = TIPS["models_remote_search"]
+        self.search_switch.set_tooltip_text(tip)
+        self.search_label.set_tooltip_text(tip)
+        server = status.shown()
+        if self._search_error:
+            note = self._search_error
+        elif status.problem:
+            note = status.problem
+        elif waiting:
+            note = "This switch waits until indexing stops."
+        elif status.on:
+            note = f"Chat uses {server or 'the remote AI server'}. Library search uses the local search model."
+        elif server:
+            note = f"NOMAD sends chat and library search to {server}."
+        else:
+            note = ""
+        self._set_note(self.search_note, note)
+        self._guard = True
+        try:
+            self.search_switch.set_active(status.on)
+            self.search_switch.set_state(status.on)
+        finally:
+            self._guard = False
+
     def on_refresh(self, *_args) -> None:
+        self._read_remote_search()
         self._begin_load()
 
     def on_model_changed(self, *_args) -> None:
@@ -577,7 +759,7 @@ class ModelPage:
     def on_install_changed(self, *_args) -> None:
         reason = forked_reason(
             self.tag_entry.get_text(),
-            self.gguf_entry.get_text(),
+            *self._gguf_paths(),
             self.mmproj_entry.get_text(),
             self.install_name.get_text(),
         )
@@ -591,6 +773,72 @@ class ModelPage:
             self.fork_check.set_no_show_all(True)
             self._set_note(self.fork_note, "")
         self._paint_index_note()
+
+    def on_order(self, *_args) -> None:
+        if self._busy:
+            return
+        if not self._loaded:
+            self.status.set_text("Models are still loading.")
+            return
+        names = page_menu(self._catalog, [item["name"] for item in self._tags])
+        if not names:
+            self.status.set_text("No models are installed.")
+            return
+        ordered = self._order_dialog(names)
+        if not ordered:
+            return
+        self._start("Saving the order…", lambda _report: self._save_order(ordered))
+
+    def _order_dialog(self, names: list[str]) -> list[str] | None:
+        gtk = self.gtk
+        dialog = gtk.Dialog(title="Model order", transient_for=self.parent, modal=True, destroy_with_parent=True)
+        dialog.add_button("Cancel", gtk.ResponseType.CANCEL)
+        dialog.add_button("Save order", gtk.ResponseType.OK)
+        dialog.set_default_response(gtk.ResponseType.OK)
+        dialog.set_default_size(560, 460)
+        area = dialog.get_content_area()
+        area.set_border_width(12)
+        area.set_spacing(8)
+        hint = gtk.Label(label="Drag a row up or down. The top row is first.")
+        hint.set_xalign(0)
+        hint.set_tooltip_text(TIPS["models_order"])
+        area.pack_start(hint, False, False, 0)
+        store = gtk.ListStore(str, str, str)
+        for name in names:
+            pref = self._catalog.get("models", {}).get(name) or {}
+            store.append([name, pref.get("label") or name, menu_place(pref)])
+        tree = gtk.TreeView(model=store)
+        tree.set_reorderable(True)
+        tree.set_headers_visible(True)
+        tree.set_tooltip_column(0)
+        self._ellipsize_column(tree, "Model", 1)
+        place = gtk.CellRendererText()
+        tree.append_column(gtk.TreeViewColumn("Assistant", place, text=2))
+        scroll = gtk.ScrolledWindow()
+        scroll.set_policy(gtk.PolicyType.AUTOMATIC, gtk.PolicyType.AUTOMATIC)
+        scroll.set_shadow_type(gtk.ShadowType.IN)
+        scroll.set_size_request(520, 360)
+        scroll.add(tree)
+        area.pack_start(scroll, True, True, 0)
+        dialog.show_all()
+        try:
+            response = dialog.run()
+            if response != gtk.ResponseType.OK:
+                return None
+            return [store[row][0] for row in range(len(store))]
+        finally:
+            dialog.destroy()
+
+    def _save_order(self, names: list[str]) -> dict:
+        """Write the dragged order. A label or a job that is not saved yet stays unsaved."""
+        updated = apply_menu_order(read_catalog(catalog_path()), names)
+        write_catalog(catalog_path(), updated)
+        try:
+            note = publish_menu(self.install, updated)
+        except MenuPatchError as exc:
+            note = str(exc)
+        orders = {name: int(pref["order"]) for name, pref in updated["models"].items()}
+        return {"kind": "note", "note": "Order saved. " + note, "orders": orders}
 
     def on_browse(self, _button, entry) -> None:
         gtk = self.gtk
@@ -615,6 +863,51 @@ class ModelPage:
         if response == gtk.ResponseType.OK and filename:
             entry.set_text(filename)
 
+    def on_add_gguf(self, *_args) -> None:
+        gtk = self.gtk
+        chooser = gtk.FileChooserDialog(
+            title="GGUF files",
+            parent=self.parent,
+            action=gtk.FileChooserAction.OPEN,
+            buttons=(
+                gtk.STOCK_CANCEL,
+                gtk.ResponseType.CANCEL,
+                gtk.STOCK_OPEN,
+                gtk.ResponseType.OK,
+            ),
+        )
+        chooser.set_select_multiple(True)
+        filt = gtk.FileFilter()
+        filt.set_name("GGUF")
+        filt.add_pattern("*.gguf")
+        chooser.add_filter(filt)
+        response = chooser.run()
+        filenames = list(chooser.get_filenames() or [])
+        chooser.destroy()
+        if response != gtk.ResponseType.OK:
+            return
+        skipped = False
+        for filename in filenames:
+            path = str(Path(filename).expanduser())
+            if not path.lower().endswith(".gguf"):
+                skipped = True
+                continue
+            if path in self._gguf_paths():
+                continue
+            self.gguf_store.append([path, Path(path).name])
+        if skipped:
+            self.status.set_text("Choose a .gguf file.")
+        self.on_install_changed()
+
+    def on_remove_gguf(self, *_args) -> None:
+        model, rows = self.gguf_tree.get_selection().get_selected_rows()
+        for row in reversed(rows):
+            self.gguf_store.remove(model.get_iter(row))
+        self.on_install_changed()
+
+    def _gguf_paths(self) -> list[str]:
+        return [self.gguf_store[row][0] for row in range(len(self.gguf_store))]
+
     def on_save(self, *_args) -> None:
         name = self._selected()
         if not name or self._busy:
@@ -629,6 +922,17 @@ class ModelPage:
             return
         phase = self.session.view().get("phase")
         catalog = json.loads(json.dumps(self._catalog))
+        restart = False
+        kind = "reader"
+        if form["details_ready"] and name != BENCHMARK_MODEL:
+            kind = service_kind(self.install.admin_container)
+            if kind in ("stock", "legacy"):
+                if busy_reason(phase) or not self._confirm_context_restart():
+                    restart = False
+                else:
+                    restart = True
+        self._context_restart = restart
+        self._context_kind = kind
         self._start("Saving…", lambda report: self._save(name, form, phase, catalog, report))
 
     def on_test(self, *_args) -> None:
@@ -676,7 +980,7 @@ class ModelPage:
         installed = [item["name"] for item in self._tags]
         form = {
             "tag": self.tag_entry.get_text(),
-            "gguf": self.gguf_entry.get_text(),
+            "gguf": self._gguf_paths(),
             "mmproj": self.mmproj_entry.get_text(),
             "name": self.install_name.get_text(),
             "confirm": bool(self.fork_check.get_active()),
@@ -712,6 +1016,26 @@ class ModelPage:
         dialog.destroy()
         return response == gtk.ResponseType.OK
 
+    def _confirm_context_restart(self) -> bool:
+        gtk = self.gtk
+        dialog = gtk.MessageDialog(
+            transient_for=self.parent,
+            modal=True,
+            destroy_with_parent=True,
+            message_type=gtk.MessageType.WARNING,
+            buttons=gtk.ButtonsType.NONE,
+            text="Use the saved context in chat?",
+        )
+        dialog.format_secondary_text(
+            "A NOMAD update removed the piece that keeps a saved context. "
+            "Putting it back closes chat for a few seconds."
+        )
+        dialog.add_button("Cancel", gtk.ResponseType.CANCEL)
+        dialog.add_button("Restart chat", gtk.ResponseType.OK)
+        response = dialog.run()
+        dialog.destroy()
+        return response == gtk.ResponseType.OK
+
     def _selected(self) -> str:
         return self.model_combo.get_active_id() or ""
 
@@ -730,9 +1054,6 @@ class ModelPage:
 
     def _read_form(self, name: str) -> dict:
         label = clean_label(self.name_entry.get_text())
-        order_text = self.order_entry.get_text().strip()
-        if not order_text.isdigit() or int(order_text) > 9999:
-            raise ValueError("Order is a whole number up to 9999.")
         if name == BENCHMARK_MODEL:
             job = "benchmark"
         elif self.job_tasks.get_active():
@@ -745,7 +1066,6 @@ class ModelPage:
         num_ctx = None if clear_num_ctx else int(ctx)
         return {
             "label": label,
-            "order": int(order_text),
             "hidden": not self.show_check.get_active(),
             "show_sensitive": self.show_check.get_sensitive(),
             "think": think,
@@ -798,6 +1118,7 @@ class ModelPage:
         except Exception:
             log.exception("video memory")
         catalog = merge_live(read_catalog(catalog_path()), [item["name"] for item in tags], tasks or None)
+        kind = service_kind(self.install.admin_container)
         return {
             "kind": "load",
             "token": token,
@@ -809,6 +1130,7 @@ class ModelPage:
             "cap": cap,
             "vram": vram,
             "kv_error": kv_error,
+            "context_kind": kind,
         }
 
     def _fetch_show(self, name: str, token: int) -> dict:
@@ -821,7 +1143,6 @@ class ModelPage:
             catalog = merge_live(catalog, [name], self._tasks or None)
         pref = catalog["models"][name]
         pref["label"] = form["label"]
-        pref["order"] = form["order"]
         pref["think"] = form["think"]
         if form["show_sensitive"]:
             pref["hidden"] = form["hidden"]
@@ -865,7 +1186,41 @@ class ModelPage:
                     notes.append(self._write_parameters(name, form))
                     wrote = True
         tasks = name if form["job"] == "tasks" else self._tasks
+        if form["details_ready"] and name != BENCHMARK_MODEL:
+            try:
+                inherit = self._qwen_inherit() if self._context_restart and self._context_kind == "legacy" else None
+                notes.append(
+                    apply_saved_context(
+                        self.install,
+                        name,
+                        None if form["clear_num_ctx"] else form["num_ctx"],
+                        restart=self._context_restart,
+                        inherit=inherit,
+                        waiting=busy_reason(phase) is not None,
+                    )
+                )
+            except ContextPatchError as exc:
+                notes.append(str(exc))
         return {"kind": "note", "note": " ".join(notes), "catalog": catalog, "tasks": tasks, "drop_show": name if wrote else ""}
+
+    def _qwen_inherit(self) -> dict[str, int]:
+        """Windows already saved on Qwen 4 models, so replacing the old patch keeps them."""
+        found: dict[str, int] = {}
+        for item in self._tags:
+            model = item["name"]
+            if "qwen4" not in model.lower():
+                continue
+            show = self._shows.get(model) or {}
+            ctx = show.get("num_ctx")
+            if ctx not in CONTEXT_LADDER:
+                try:
+                    show = parse_show(post_json(self._base, "/api/show", {"model": model}, timeout=60))
+                    ctx = show.get("num_ctx")
+                except (OllamaError, OSError):
+                    ctx = None
+            if ctx in CONTEXT_LADDER:
+                found[model] = int(ctx)
+        return found
 
     def _write_parameters(self, name: str, form: dict) -> str:
         show = form["show"]
@@ -983,24 +1338,34 @@ class ModelPage:
             return "Size appears as the download starts." + hint
 
     def _create_gguf(self, plan: dict, models_dir: str, base: str) -> str:
-        gguf = Path(plan["gguf"])
-        if not gguf.is_file():
-            raise ValueError("The GGUF file was not found.")
-        mmproj = Path(plan["mmproj"]) if plan.get("mmproj") else None
+        raw = plan.get("ggufs") or [plan["gguf"]]
+        paths = [Path(item).expanduser() for item in raw]
+        for path in paths:
+            if not path.is_file():
+                raise ValueError(f"The GGUF file was not found: {path.name}")
+        mmproj = Path(plan["mmproj"]).expanduser() if plan.get("mmproj") else None
         if mmproj is not None and not mmproj.is_file():
             raise ValueError("The projector file was not found.")
         if not models_dir:
             raise ValueError("The Ollama models folder was not found.")
-        sizes = [gguf.stat().st_size]
+        sizes = [path.stat().st_size for path in paths]
         if mmproj is not None:
             sizes.append(mmproj.stat().st_size)
         free = shutil.disk_usage(models_dir).free
         short = space_error(free, bytes_needed(sizes))
         if short:
             raise ValueError(short)
-        self._report(file_preview(gguf), None)
-        files = {gguf.name: "sha256:" + self._ensure_blob(models_dir, gguf)}
+        preview = file_preview(paths[0])
+        if len(paths) > 1:
+            preview += f", and {len(paths) - 1} more"
+        self._report(preview, None)
+        # The published file name is how Ollama tells one shard from the next.
+        files = {}
+        for path in paths:
+            self._report(f"Reading {path.name}…", None)
+            files[path.name] = "sha256:" + self._ensure_blob(models_dir, path)
         if mmproj is not None:
+            self._report("Reading the projector…", None)
             files["mmproj.gguf"] = "sha256:" + self._ensure_blob(models_dir, mmproj)
         payload = create_payload(
             plan["name"],
@@ -1071,7 +1436,9 @@ class ModelPage:
             self.delete_button,
             self.install_button,
             self.refresh_button,
-            self.gguf_browse,
+            self.order_button,
+            self.gguf_add,
+            self.gguf_remove,
             self.mmproj_browse,
         ):
             button.set_sensitive(not busy)
@@ -1081,6 +1448,7 @@ class ModelPage:
             self.progress.hide()
             self.progress.set_no_show_all(True)
             self._paint_index_note()
+        self._paint_remote_search()
 
     def _finish(self, result) -> bool:
         self._busy = False
@@ -1098,8 +1466,21 @@ class ModelPage:
             if self._selected() == name:
                 self._fill_details(name)
             return False
+        if isinstance(result, dict) and result.get("kind") == "search":
+            self._got_remote_search(result["search"], result.get("error") or "")
+            self.status.set_text(str(result.get("note") or ""))
+            if result["search"].on and not self._loaded:
+                self._pending_note = str(result.get("note") or "")
+                self._begin_load()
+            return False
         if isinstance(result, dict):
             select = result.get("select") or ""
+            if result.get("orders"):
+                for name, order in result["orders"].items():
+                    pref = self._catalog.get("models", {}).get(name)
+                    if pref is not None:
+                        pref["order"] = int(order)
+                self._fill_combo(select or self._selected())
             if result.get("catalog") is not None:
                 self._catalog = result["catalog"]
                 if not result.get("reload"):
@@ -1113,7 +1494,8 @@ class ModelPage:
                 self._pending_select = select
                 self._begin_load()
             return False
-        self.status.set_text(str(result))
+        pending, self._pending_note = getattr(self, "_pending_note", ""), ""
+        self.status.set_text(f"{pending} {result}".strip())
         return False
 
     def _apply_load(self, result: dict) -> None:
@@ -1125,6 +1507,7 @@ class ModelPage:
         self._last = result.get("last") or ""
         self._cap = result.get("cap") or ""
         self._vram = result.get("vram")
+        self._context_reader = result.get("context_kind") in ("reader", "legacy")
         self._shows = {}
         names = [item["name"] for item in self._tags]
         preferred = getattr(self, "_pending_select", "") or self._last
@@ -1134,6 +1517,9 @@ class ModelPage:
             preferred = ordered[0] if ordered else ""
         self._fill_combo(preferred)
         note = f"{len(self._tags)} models."
+        pending, self._pending_note = getattr(self, "_pending_note", ""), ""
+        if pending:
+            note = f"{pending} {note}"
         if result.get("kv_error"):
             note += " " + str(result["kv_error"])
         self.status.set_text(note)
@@ -1163,7 +1549,6 @@ class ModelPage:
         self._guard = True
         try:
             self.name_entry.set_text(pref.get("label") or "")
-            self.order_entry.set_text(str(pref.get("order") if pref else ""))
             job = pref.get("job") or "chat"
             if job == "tasks":
                 self.job_tasks.set_active(True)
@@ -1234,7 +1619,11 @@ class ModelPage:
             model_bytes=model_bytes,
             kv_bytes_per_token=kv_bytes_for(show.get("model_info"), show.get("parameter_size"), name),
         )
-        self._set_note(self.context_label, context_sentence(advice, show.get("context_length"), cap))
+        forced = read_overrides(overrides_path(self.install.storage_host)).get(name)
+        sentence = context_sentence(advice, show.get("context_length"), cap, forced)
+        if forced and not self._context_reader:
+            sentence += " Save again so chat uses it. A NOMAD update removes that until you save."
+        self._set_note(self.context_label, sentence)
         current = show.get("num_ctx")
         self.context_combo.remove_all()
         self.context_combo.append("auto", "Auto")
@@ -1277,12 +1666,15 @@ class ModelPage:
         if waiting != self._index_wait:
             self._index_wait = waiting
             self._set_note(self.index_note, waiting)
+            self._paint_remote_search()
         if self._busy:
             return
         self.test_button.set_sensitive(not waiting)
         self.delete_button.set_sensitive(not waiting)
         self.refresh_button.set_sensitive(True)
-        self.gguf_browse.set_sensitive(True)
+        self.order_button.set_sensitive(True)
+        self.gguf_add.set_sensitive(True)
+        self.gguf_remove.set_sensitive(True)
         self.mmproj_browse.set_sensitive(True)
         self.install_button.set_sensitive(self._install_allowed(phase))
         self.save_button.set_sensitive(True)
@@ -1294,7 +1686,7 @@ class ModelPage:
             return False
         reason = forked_reason(
             self.tag_entry.get_text(),
-            self.gguf_entry.get_text(),
+            *self._gguf_paths(),
             self.mmproj_entry.get_text(),
             self.install_name.get_text(),
         )

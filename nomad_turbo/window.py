@@ -1,4 +1,4 @@
-"""Control window. Opening it does not pause NOMAD or delete anything."""
+"""Control window. Opening it does not delete anything. Stay on starts a session."""
 
 from __future__ import annotations
 
@@ -111,7 +111,7 @@ log = logging.getLogger("nomad_turbo")
 REPO_URL = "https://github.com/Vibe-Dragon/Nomad-TURBO-Index"
 NOMAD_REPO_URL = "https://github.com/Crosstalk-Solutions/project-nomad"
 # The README's tested-version sentence uses this same fact.
-TESTED_NOMAD_VERSION = "1.35.3"
+TESTED_NOMAD_VERSION = "1.37.0"
 
 
 def about_facts() -> dict[str, str]:
@@ -463,7 +463,7 @@ def open_window() -> int:
         app.model_page.repair_menu_async()
     except Exception:
         log.exception("chat menu")
-    # Opening the window does not start indexing. The desktop icon stays the app icon.
+    # Stay on starts a session after the library scan. The desktop icon stays the app icon until then.
     write_shortcut(False)
     try:
         app.run()
@@ -638,6 +638,7 @@ class _Window:
         self.repair_starting = False
         self._repair_told = False
         self.qdrant_stop = threading.Event()
+        self._stay_on_armed = bool(getattr(install, "keep_control", False))
         self.qdrant_text = "Checking Qdrant…"
         self.qdrant_ready = False
         self.collection_missing = False
@@ -994,7 +995,7 @@ class _Window:
         self.start_button.connect("clicked", lambda *_: self.on_start(False))
         self.delete_button.connect("clicked", self.on_delete_index)
         self.rescan_button.connect("clicked", lambda *_: self.begin_scan())
-        self.stop_button.connect("clicked", lambda *_: self.session.stop.set())
+        self.stop_button.connect("clicked", self.on_stop)
         self.export_button.connect("clicked", self.on_export)
         self.start_tip = TIPS["start"]
         self.start_button.set_tooltip_text(TIPS["start"])
@@ -1375,7 +1376,13 @@ class _Window:
         self._stop_all()
         self.session.close_requested = True
 
+    def on_stop(self, *_args) -> None:
+        """Stop ends this session. Stay on starts again the next time the window opens."""
+        self._stay_on_armed = False
+        self.session.stop.set()
+
     def _stop_all(self) -> None:
+        self._stay_on_armed = False
         self.session.stop.set()
         self.repair_stop.set()
 
@@ -1876,7 +1883,40 @@ class _Window:
         self.status.set_text(note)
         log.info(note)
         self.refresh_rows()
+        self._maybe_stay_on_start()
         return False
+
+    def _repair_holding(self) -> bool:
+        path = state_dir() / "status.json"
+        try:
+            import json
+
+            return bool(json.loads(path.read_text()).get("repair_hold"))
+        except (OSError, json.JSONDecodeError, AttributeError):
+            return False
+
+    def _maybe_stay_on_start(self) -> None:
+        """Start a Stay-on session once the library and Qdrant are ready."""
+        from nomad_turbo.decisions import stay_on_opens_session
+
+        # The window tick must not wait on the session lock. Install holds the same Stay-on value.
+        keep = bool(getattr(self.install, "keep_control", False))
+        armed = bool(getattr(self, "_stay_on_armed", False))
+        if not keep or not armed:
+            return
+        if not stay_on_opens_session(
+            keep_control=keep,
+            armed=armed,
+            rows_ready=bool(self.rows_ready),
+            qdrant_ready=bool(self.qdrant_ready),
+            scanning=bool(self.scanning),
+            work_alive=self._work_alive(),
+            repair_hold=self._repair_holding(),
+        ):
+            return
+        if self.on_start(False):
+            self._stay_on_armed = False
+            log.info("Stay on started a session. Turbo will index new files as they arrive.")
 
     def _make_index_tree(self, headed, model, *, headers: bool, fit: bool):
         """File columns shared by the pinned row and the folder tree."""
@@ -2620,10 +2660,13 @@ class _Window:
         value = bool(button.get_active())
         self.session.set_keep_control(value)
         self.install.keep_control = value
+        self._stay_on_armed = value
         try:
             save_install(self.install)
         except Exception:
             log.exception("could not save the stay-on setting")
+        if value:
+            self._maybe_stay_on_start()
 
     def on_parallel_ocr(self, button) -> None:
         """Experimental overlap. The running file keeps going. The next Start uses this."""
@@ -3807,7 +3850,7 @@ class _Window:
             schedule.release_measure(self.session)
 
     def on_tick(self) -> bool:
-        """Paint the latest reading. This does not call embed, OCR, or a worker lock."""
+        """Paint the latest reading. A waiting Stay-on start may begin here."""
         self.tick += 1
         try:
             if self.raise_requested:
@@ -3828,6 +3871,7 @@ class _Window:
             self.qdrant_stop.set()
             self.gtk.main_quit()
             return False
+        self._maybe_stay_on_start()
         return True
 
     def _apply_reading(self, reading) -> None:

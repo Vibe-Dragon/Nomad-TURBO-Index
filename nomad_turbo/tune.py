@@ -1,5 +1,8 @@
 """Live embed-batch advice from finished calls.
 
+While the steady pipeline runs, its own tuner (pace.py) decides and
+tune_advice passes that decision on. The rules below serve the older loop.
+
 The count is chunks per call. Auto may raise it past the old percent ceiling
 while a larger count is still faster on the same publication and the same
 article length. It steps down when a larger count is clearly slower on that
@@ -352,6 +355,24 @@ def _hold_text(hold: TuneHold) -> str:
     return "A larger call was slower. Auto will try a larger batch only after a short wait."
 
 
+def _live_advice(count: int, auto: bool, hold: TuneHold | None) -> TuneAdvice | None:
+    """Advice from the tuner inside the running indexer, when there is one."""
+    import sys
+
+    plan = sys.modules.get("nomad_turbo.server_plan")
+    control = getattr(plan, "ACTIVE", None)
+    if control is None:
+        return None
+    tuner = control.tuner
+    if not auto:
+        text = tuner.text if not tuner.auto else "Watching embed speed at this batch size."
+        return TuneAdvice(text, count, False, hold)
+    if not tuner.auto:
+        return TuneAdvice("Watching embed speed before trying another batch size.", count, False, hold)
+    target = clamp_embed_chunks(tuner.size)
+    return TuneAdvice(tuner.text, target, target != count, hold)
+
+
 def tune_advice(
     samples: list[EmbedSample],
     count: int,
@@ -399,6 +420,9 @@ def tune_advice(
             False,
             hold,
         )
+    live = _live_advice(count, auto, hold)
+    if live is not None:
+        return live
     if memory is None:
         memory = {}
     _remember_paces(samples, memory)

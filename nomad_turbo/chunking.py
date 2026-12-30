@@ -12,6 +12,7 @@ not drop the rest of a book, law, or other long page to save a call.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 
@@ -45,18 +46,33 @@ _STOP = {
 }
 
 
+# JavaScript \s, which stock chunkTextHash uses. Python \s also treats
+# U+001C-U+001F and U+0085 as space, and it leaves U+FEFF in place.
+_JS_SPACE = re.compile(
+    "[\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680"
+    "\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+"
+)
+
+
+def chunk_text_hash(text: str) -> str:
+    """Stock NOMAD's ZIM chunk hash: SHA-1 of whitespace-collapsed trimmed text.
+
+    Search does not read this field. A later stock walk of the same file
+    skips a chunk whose hash is already stored, so a Turbo point needs the
+    same hash stock would have written.
+    """
+    normalized = _JS_SPACE.sub(" ", text or "").strip(" ")
+    return hashlib.sha1(normalized.encode("utf-8")).hexdigest()
+
+
+# Control characters other than tab, newline, and return, plus lone surrogates.
+_UNSAFE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]+")
+
+
 def sanitize(text: str) -> str:
-    keep = []
-    for char in text:
-        code = ord(char)
-        if code == 0:
-            continue
-        if 1 <= code <= 8 or code in (11, 12) or 14 <= code <= 31 or code == 127:
-            continue
-        if 0xD800 <= code <= 0xDFFF:
-            continue
-        keep.append(char)
-    return "".join(keep).strip()
+    if _UNSAFE.search(text) is not None:
+        text = _UNSAFE.sub("", text)
+    return text.strip()
 
 
 def estimate_tokens(text: str) -> int:
@@ -125,6 +141,11 @@ def embed_input(chunk: str, prefix: str = DOCUMENT_PREFIX) -> tuple[str, str]:
     return prefixed, payload
 
 
+# ASCII whitespace is the set str.isspace accepts below 128.
+_WORD_PAIR = re.compile("[A-Za-z0-9][A-Za-z0-9]?")
+_SYMBOL = re.compile("[^A-Za-z0-9\t\n\x0b\x0c\r\x1c-\x1f ]")
+
+
 def token_upper_bound(text: str) -> int:
     """A high guess used only to stay inside the embed context.
 
@@ -133,21 +154,10 @@ def token_upper_bound(text: str) -> int:
     """
     if not text:
         return 0
-    bound = 0
-    word = 0
-    for char in text:
-        if char.isascii() and char.isalnum():
-            word += 1
-            continue
-        if word:
-            bound += (word + 1) // 2
-            word = 0
-        if char.isascii() and char.isspace():
-            continue
-        bound += 1
-    if word:
-        bound += (word + 1) // 2
-    return max(bound, 1)
+    # Each pair of word characters is one token, and a lone last one is another.
+    pairs = len(_WORD_PAIR.findall(text))
+    symbols = len(_SYMBOL.findall(text))
+    return max(pairs + symbols, 1)
 
 
 def halve_text(text: str) -> tuple[str, str] | None:
@@ -187,7 +197,12 @@ def _over_budget(payload: str, prefix: str, limit: int) -> bool:
     section instead of dropping the end of it.
     """
     whole = prefix + payload
-    return token_upper_bound(whole) > limit or estimate_tokens(whole) > MAX_SAFE_TOKENS
+    if estimate_tokens(whole) > MAX_SAFE_TOKENS:
+        return True
+    # The high guess never passes one token per character.
+    if len(whole) <= limit:
+        return False
+    return token_upper_bound(whole) > limit
 
 
 def _fit_payload(payload: str, prefix: str, limit: int, depth: int) -> list[tuple[str, str]]:
@@ -204,14 +219,20 @@ def _fit_payload(payload: str, prefix: str, limit: int, depth: int) -> list[tupl
     return _fit_payload(left, prefix, limit, depth + 1) + _fit_payload(right, prefix, limit, depth + 1)
 
 
+_NON_WORD = re.compile(r"[^\w]+")
+
+
 def keywords(*parts: str) -> str:
-    found: list[str] = []
-    seen: set[str] = set()
+    found: dict[str, None] = {}
+    strip = _NON_WORD.sub
+    stop = _STOP
     for part in parts:
-        for word in re.split(r"\s+", part or ""):
-            token = re.sub(r"[^\w]", "", word).lower()
-            if len(token) <= 2 or token in _STOP or token in seen:
-                continue
-            seen.add(token)
-            found.append(token)
+        if not part:
+            continue
+        # str.split() breaks on the same characters as \s.
+        for word in dict.fromkeys(part.split()):
+            token = word if word.isalnum() else strip("", word)
+            token = token.lower()
+            if len(token) > 2 and token not in stop:
+                found[token] = None
     return " ".join(found)
